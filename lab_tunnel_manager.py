@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = '1.0.1'
+VERSION = '1.0.2'
 
 # Paths can be moved with environment variables (used by the tests).
 ETC_DIR = Path(os.environ.get('LAB_TUNNEL_MANAGER_ETC', '/etc/lab-tunnel-manager'))
@@ -64,6 +64,7 @@ VPN_DIR = ETC_DIR / 'vpns'
 KILLSWITCH_FILE = ETC_DIR / 'killswitch.nft'
 STATE_FILE = STATE_DIR / 'state.json'
 EVENTS_FILE = STATE_DIR / 'events.jsonl'
+HISTORY_FILE = STATE_DIR / 'history.json'
 
 IFACE = 'wg-labtunnel'             # the one tunnel interface, used by whichever VPN is active
 ACTIVE_CONF = WG_DIR / f'{IFACE}.conf'
@@ -82,7 +83,9 @@ RECONNECT_GRACE = 45               # s after connecting before a dead tunnel is 
 RECONNECT_EVERY = 120              # s between automatic reconnect attempts
 CONNECT_WAIT = 20                  # s a new tunnel gets to start carrying traffic
 MONITOR_STUCK = 150                # s without progress before the watchdog lets systemd restart us
-HISTORY_LEN = 60
+HISTORY_SLOT = 180                 # s per bar in the history strip...
+HISTORY_LEN = 60                   # ...and 60 bars: the last 3 hours
+SEVERITY = {'ok': 0, 'none': 1, 'down': 2, 'leak': 3}
 EVENTS_SHOWN = 15
 EVENTS_KEPT = 300
 SESSION_DAYS = 30
@@ -146,6 +149,12 @@ def read_text(path):
         return path.read_text(encoding='utf-8')
     except FileNotFoundError:
         return None
+
+
+def read_state():
+    """state.json as a dict, whatever is (or isn't) in the file."""
+    state = read_json(STATE_FILE, {})
+    return state if isinstance(state, dict) else {}
 
 
 def read_json(path, default):
@@ -348,6 +357,12 @@ def killswitch_loaded():
             and f'oifname "{IFACE}" accept' in out and 'admin-prohibited' in out)
 
 
+def killswitch_off_loaded():
+    """The "off" variant is loaded: our table is there (guarding the page), without the output chain."""
+    code, out, _ = run(['nft', 'list', 'table', 'inet', NFT_TABLE], timeout=5)
+    return code == 0 and 'hook input' in out and 'hook output' not in out
+
+
 def load_killswitch():
     code, _, err = run(['nft', '-f', str(KILLSWITCH_FILE)], timeout=15)
     return code == 0, err
@@ -400,7 +415,7 @@ def live_stats():
 
 # ───────────────────────────── leak checks ─────────────────────────────
 
-def leak_checks(connected, home_ip):
+def leak_checks(connected, home_ip, killswitch_on=True):
     """Run every check once. `connected` says whether a VPN is supposed to be up.
 
     Each check is {id, name, level, text, how}; level is ok, warn (not working, but nothing
@@ -414,7 +429,9 @@ def leak_checks(connected, home_ip):
 
     # Kill switch
     how = f'nft table inet {NFT_TABLE}'
-    if killswitch_loaded():
+    if not killswitch_on:
+        add('killswitch', 'Kill switch', 'fail', 'Turned OFF on this page: if the VPN drops, traffic leaves without it', how)
+    elif killswitch_loaded():
         add('killswitch', 'Kill switch', 'ok', 'On: nothing can leave except through the tunnel', how)
     else:
         add('killswitch', 'Kill switch', 'fail', 'OFF: traffic could leave without the VPN', how)
@@ -490,7 +507,8 @@ def leak_checks(connected, home_ip):
     else:
         add('ipv6', 'IPv6', 'fail', f'Reached the internet outside the tunnel as {t6["ip"]}', how)
 
-    levels = {c['level'] for c in checks}
+    # Turned off on purpose isn't a leak by itself (the page shows it in red); real leaks still count.
+    levels = {c['level'] for c in checks if killswitch_on or c['id'] != 'killswitch'}
     if 'fail' in levels:
         level = 'leak'
     elif not connected:
@@ -762,7 +780,7 @@ def same_config(a, b):
 
 # ───────────────────────────── kill switch rules ─────────────────────────────
 
-def killswitch_rules(port, allowed):
+def killswitch_rules(port, allowed, enabled=True):
     """nftables rules: nothing leaves for the internet except through the tunnel.
 
     Allowed out: the tunnel itself, WireGuard's own encrypted packets (marked), the local
@@ -771,6 +789,9 @@ def killswitch_rules(port, allowed):
     Forwarded traffic (Docker containers) gets the same treatment. Nothing on the VPN side
     can open a connection to this VM or its containers, and the web page's port only
     accepts the allowed ranges.
+
+    With enabled=False (kill switch turned off on the page) nothing outgoing is blocked;
+    only the inbound protection above stays.
     """
     nets = [ipaddress.ip_network(n) for n in allowed]
     web = []
@@ -796,6 +817,26 @@ def killswitch_rules(port, allowed):
 		# everything else would reach the internet without the VPN
 		reject with icmpx type admin-prohibited"""
     web_rules = ''.join(f'\n\t\t{rule}' for rule in web)
+    if not enabled:
+        return f"""\
+table inet {NFT_TABLE}
+delete table inet {NFT_TABLE}
+
+table inet {NFT_TABLE} {{
+	# kill switch turned OFF on the page: outgoing traffic is not blocked
+	chain forward {{
+		type filter hook forward priority 0; policy accept;
+		iifname "{IFACE}" ct state new drop
+	}}
+
+	chain input {{
+		type filter hook input priority 0; policy accept;
+		iifname "{IFACE}" ct state new drop
+		iifname "lo" tcp dport {port} accept{web_rules}
+		tcp dport {port} drop
+	}}
+}}
+"""
     return f"""\
 #!/usr/sbin/nft -f
 # Lab Tunnel Manager kill switch, written by "lab-tunnel-manager setup": edits here are overwritten.
@@ -895,13 +936,16 @@ class App:
         self.op_lock = threading.Lock()     # one tunnel change or check run at a time
         self.login_lock = threading.Lock()  # failed logins are slowed down one at a time
         self.wake = threading.Event()
-        state = read_json(STATE_FILE, {}) or {}
+        state = read_state()
         active = state.get('active')
         self.active = active if isinstance(active, str) and ID_RE.fullmatch(active) else None
         self.interval = state.get('interval') if state.get('interval') in INTERVALS else 10
+        # Off only if it was turned off on purpose; anything unclear means on.
+        self.killswitch_on = state.get('killswitch') is not False
+        self.ks_lock = threading.Lock()     # one kill switch change at a time
         self.switching = None
         self.result = None
-        self.history = collections.deque(maxlen=HISTORY_LEN)
+        self.history = self._load_history()  # slot number -> {slot, level, fails, checks}
         self.events = collections.deque(self._load_events(), maxlen=EVENTS_SHOWN)
         self.vpns = []
         self.interfaces = []
@@ -931,6 +975,48 @@ class App:
                 events.append(e)
         return events
 
+    # ── history: the worst result per 3-minute slot, kept for 3 hours (also across restarts) ──
+
+    def _load_history(self):
+        now = int(time.time() // HISTORY_SLOT)
+        history = {}
+        saved = read_json(HISTORY_FILE, [])
+        for h in saved if isinstance(saved, list) else []:
+            try:
+                if now - HISTORY_LEN < h['slot'] <= now and h['level'] in SEVERITY:
+                    history[int(h['slot'])] = {'slot': int(h['slot']), 'level': h['level'],
+                                               'fails': str(h.get('fails', '')), 'checks': int(h.get('checks', 1))}
+            except (KeyError, TypeError, ValueError):
+                continue  # one bad entry doesn't cost the rest
+        return history
+
+    def _add_to_history(self, at, level, fails):
+        """Count a check in its slot. Caller holds self.lock. True if the file should be saved:
+        a new slot started, or the slot got worse (so a crash right after still leaves a trace)."""
+        slot = int(at // HISTORY_SLOT)
+        h = self.history.get(slot)
+        if h is None:
+            self.history[slot] = {'slot': slot, 'level': level, 'fails': fails, 'checks': 1}
+            for k in [k for k in self.history if not slot - HISTORY_LEN < k <= slot]:
+                del self.history[k]  # too old, or "from the future" after the clock was set back
+            return True
+        h['checks'] += 1
+        if SEVERITY[level] > SEVERITY[h['level']]:
+            h['level'], h['fails'] = level, fails
+            return True
+        if level == 'leak' and fails and fails not in h['fails']:
+            h['fails'] = ', '.join(dict.fromkeys(h['fails'].split(', ') + fails.split(', ')))
+            return True
+        return False
+
+    def _save_history(self):
+        with self.lock:
+            data = json.dumps(sorted(self.history.values(), key=lambda h: h['slot']))
+            try:
+                write_file(HISTORY_FILE, data + '\n')
+            except OSError as e:
+                log.error('Could not save %s: %s', HISTORY_FILE, e)
+
     def _trim_events(self):
         """Keep the event file small: once it has twice EVENTS_KEPT lines, cut it to the last EVENTS_KEPT."""
         if self.event_lines <= 2 * EVENTS_KEPT:
@@ -959,7 +1045,8 @@ class App:
     def save_state(self):
         with self.lock:  # one writer at a time, so an older state can never overwrite a newer one
             try:
-                write_file(STATE_FILE, json.dumps({'active': self.active, 'interval': self.interval}) + '\n')
+                write_file(STATE_FILE, json.dumps({'active': self.active, 'interval': self.interval,
+                                                   'killswitch': self.killswitch_on}) + '\n')
             except OSError as e:
                 log.error('Could not save %s: %s', STATE_FILE, e)
 
@@ -1039,7 +1126,26 @@ class App:
         except ConfigError:
             pass  # already reported; the monitor keeps trying
 
-    def heal_killswitch(self):
+    def heal_killswitch(self, toggled=False):
+        """Make the loaded rules match the choice on the page: the kill switch, or (turned off)
+        just the protection of this page. Runs every 2 seconds, and right after a toggle."""
+        with self.ks_lock:
+            if self.killswitch_on:
+                self._heal_on(toggled)
+            else:
+                self._heal_off()
+
+    def _heal_off(self):
+        if killswitch_off_loaded():
+            self.killswitch_ok = True
+            return
+        rules = killswitch_rules(self.settings['port'], self.settings['allowed'], enabled=False)
+        code, _, err = run(['nft', '-f', '/dev/stdin'], stdin=rules, timeout=15)
+        if code != 0 and self.killswitch_ok is not False:
+            log.error('Could not load the rules for a turned-off kill switch: %s', err)
+        self.killswitch_ok = code == 0
+
+    def _heal_on(self, toggled):
         if killswitch_loaded():
             self.killswitch_ok = True
             return
@@ -1057,7 +1163,7 @@ class App:
                     log.error('Could not write %s: %s', KILLSWITCH_FILE, e)
             else:
                 err = err2 or err
-        if loaded:
+        if loaded and not toggled:
             self.event('warn', 'The kill switch rules were missing and have been loaded again.')
         elif self.killswitch_ok is not False:  # say it once, not every 2 seconds
             log.error('Could not load the kill switch: %s', err)
@@ -1068,14 +1174,18 @@ class App:
         self.next_check = time.time() + self.interval
         self.refresh_vpns()
         with self.lock:
-            active = self.active
-        result = leak_checks(active is not None, self.settings.get('home_ip'))
+            active, ks_on = self.active, self.killswitch_on
+        result = leak_checks(active is not None, self.settings.get('home_ip'), ks_on)
         interfaces, lan = list_interfaces()
         live = live_stats() if active else None
-        fails = ', '.join(c['name'] for c in result['checks'] if c['level'] == 'fail')
+        # what leaked (a kill switch turned off on purpose is shown, but isn't a leak)
+        fails = ', '.join(c['name'] for c in result['checks']
+                          if c['level'] == 'fail' and (ks_on or c['id'] != 'killswitch'))
         with self.lock:
             self.result, self.interfaces, self.lan, self.live = result, interfaces, lan, live
-            self.history.append({'at': result['at'], 'level': result['level'], 'fails': fails})
+            changed = self._add_to_history(result['at'], result['level'], fails)
+        if changed:
+            self._save_history()
         self.note_change(result, fails, active)
 
     def note_change(self, result, fails, active):
@@ -1197,10 +1307,11 @@ class App:
             return {
                 'version': VERSION, 'now': time.time(),
                 'host': {'name': socket.gethostname(), 'lan': self.lan},
-                'interval': self.interval, 'intervals': INTERVALS,
+                'interval': self.interval, 'intervals': INTERVALS, 'killswitch': self.killswitch_on,
                 'active': self.active, 'switching': self.switching,
                 'vpns': [self.vpn_view(v) for v in self.vpns],
-                'result': self.result, 'history': list(self.history),
+                'result': self.result, 'historySlot': HISTORY_SLOT, 'historyLen': HISTORY_LEN,
+                'history': sorted(self.history.values(), key=lambda h: h['slot']),
                 'interfaces': self.interfaces, 'events': list(self.events)[::-1],
             }
 
@@ -1326,6 +1437,32 @@ class App:
             if in_use:
                 self.run_checks()
         self.locked(go)
+        return self.status()
+
+    def api_killswitch(self, body):
+        """Turn the kill switch on or off. Off: nothing outgoing is blocked any more."""
+        on = body.get('on')
+        if not isinstance(on, bool):
+            raise ConfigError('Expected "on": true or false.')
+        with self.ks_lock:  # the 2-second repair loop waits, so it never sees a half-made change
+            changed = on != self.killswitch_on
+            with self.lock:
+                self.killswitch_on = on
+            self.save_state()
+            if on:
+                self._heal_on(toggled=True)
+            else:
+                self._heal_off()
+        if changed:
+            self.event('ok' if on else 'fail', 'Kill switch turned on.' if on else
+                       'Kill switch turned OFF on the page: if the VPN drops, traffic leaves without it.')
+        if not self.killswitch_ok:
+            raise ConfigError('Could not change the firewall rules. Details: journalctl -u lab-tunnel-manager')
+        if self.op_lock.acquire(timeout=30):  # show the new state; if a change is running, the next check will
+            try:
+                self.run_checks()
+            finally:
+                self.op_lock.release()
         return self.status()
 
     def api_settings(self, body):
@@ -1473,6 +1610,7 @@ ROUTES = {
     ('POST', '/api/vpn/add'): App.api_add,
     ('POST', '/api/vpn/remove'): App.api_remove,
     ('POST', '/api/settings'): App.api_settings,
+    ('POST', '/api/killswitch'): App.api_killswitch,
 }
 HEADERS = {
     'X-Content-Type-Options': 'nosniff',
@@ -1678,7 +1816,8 @@ def cmd_setup(args):
     require_root()
     ETC_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     VPN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    s = read_json(SETTINGS_FILE, {}) or {}
+    s = read_json(SETTINGS_FILE, {})
+    s = s if isinstance(s, dict) else {}
     print('Press Enter to keep the value in [brackets].\n')
 
     current_port = s.get('port')
@@ -1728,13 +1867,13 @@ def cmd_setup(args):
               + (f'Keeping {home_ip}.' if home_ip else 'The home IP comparison will be skipped.'))
 
     rules = checked_rules(port, allowed)
-    write_file(KILLSWITCH_FILE, rules)
     s.update(port=port, allowed=allowed, password=password, secret=secret, home_ip=home_ip)
     write_file(SETTINGS_FILE, json.dumps(s, indent=2) + '\n')
     print(f'\nSaved {SETTINGS_FILE} and {KILLSWITCH_FILE}')
     if args.no_apply:  # install.sh applies them itself
+        write_file(KILLSWITCH_FILE, rules)
         return 0
-    loaded, err = load_killswitch()
+    loaded, err = apply_killswitch(rules, port, allowed)
     print('Kill switch rules loaded.' if loaded else f'Could not load the kill switch rules: {err}')
     restart_service()
     return 0 if loaded else 1
@@ -1743,13 +1882,23 @@ def cmd_setup(args):
 def checked_rules(port, allowed):
     """The kill switch rules for these settings, after nft has checked them (without loading)."""
     try:
-        rules = killswitch_rules(port, allowed)
+        rules, off = killswitch_rules(port, allowed), killswitch_rules(port, allowed, enabled=False)
     except (TypeError, ValueError) as e:
         raise SystemExit(f'The settings have a bad port or allowed range ({e}). Fix them with: sudo lab-tunnel-manager setup')
-    code, _, err = run(['nft', '-c', '-f', '/dev/stdin'], stdin=rules, timeout=15)
+    code, _, err = run(['nft', '-c', '-f', '/dev/stdin'], stdin=rules + off, timeout=15)  # both variants
     if code != 0:
         raise SystemExit(f'The kill switch rules were rejected by nft: {err}')
     return rules
+
+
+def apply_killswitch(rules, port, allowed):
+    """Write the kill switch file and load the rules that match the choice on the page. The file
+    always holds the "on" rules: that's what loads at boot, before the service decides."""
+    write_file(KILLSWITCH_FILE, rules)
+    if read_state().get('killswitch') is False:
+        code, _, err = run(['nft', '-f', '/dev/stdin'], stdin=killswitch_rules(port, allowed, enabled=False), timeout=15)
+        return code == 0, err
+    return load_killswitch()
 
 
 def cmd_rules(args):
@@ -1760,8 +1909,7 @@ def cmd_rules(args):
     if args.check:
         print('Kill switch rules OK.')
         return 0
-    write_file(KILLSWITCH_FILE, rules)
-    loaded, err = load_killswitch()
+    loaded, err = apply_killswitch(rules, int(s['port']), s['allowed'])
     print('Kill switch rules written and loaded.' if loaded else f'Could not load the kill switch rules: {err}')
     return 0 if loaded else 1
 
@@ -1809,9 +1957,10 @@ def cmd_password(args):
 
 def cmd_check(args):
     require_root()  # reading the firewall rules needs root
-    s = read_json(SETTINGS_FILE, {}) or {}
-    connected = bool((read_json(STATE_FILE, {}) or {}).get('active'))
-    result = leak_checks(connected, s.get('home_ip'))
+    s = read_json(SETTINGS_FILE, {})
+    s = s if isinstance(s, dict) else {}
+    state = read_state()
+    result = leak_checks(bool(state.get('active')), s.get('home_ip'), state.get('killswitch') is not False)
     marks = {'ok': 'ok  ', 'warn': 'WARN', 'fail': 'FAIL'}
     for c in result['checks']:
         print(f'{marks[c["level"]]}  {c["name"]:<12} {c["text"]}')

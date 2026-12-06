@@ -66,7 +66,7 @@ fi
 
 step "6/6 Checking that it answers"
 wait_healthy "$port" "$(version_of "$APP")" || die "The service did not answer on port $port. See: journalctl -u lab-tunnel-manager -n 50"
-killswitch_loaded || die "The kill switch is not loaded. See: journalctl -u $KILLSWITCH"
+rules_loaded || die "The kill switch is not loaded. See: journalctl -u $KILLSWITCH"
 echo "Running."
 
 echo

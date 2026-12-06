@@ -258,6 +258,10 @@ class KillSwitch(unittest.TestCase):
         self.assertIn('ip saddr { 192.168.50.0/24 } tcp dport 8080 accept', rules)
         self.assertIn('meta nfproto ipv6 tcp dport 8080 accept', rules)
         self.assertEqual(rules.count(f'iifname "{ltm.IFACE}" ct state new drop'), 2)  # VM and containers
+        off = ltm.killswitch_rules(8080, ['192.168.50.0/24'], enabled=False)
+        self.assertNotIn('hook output', off)
+        self.assertEqual(off.count(f'iifname "{ltm.IFACE}" ct state new drop'), 2)  # still protected inbound
+        self.assertIn('ip saddr { 192.168.50.0/24 } tcp dport 8080 accept', off)
         self.assertIn('udp sport 68 udp dport 67 accept', rules)
         self.assertNotIn('udp dport { 67', rules)
 
@@ -266,7 +270,7 @@ class KillSwitch(unittest.TestCase):
         for allowed in (['192.168.50.0/24'], ['0.0.0.0/0'], ['10.0.0.0/8', '192.168.1.5/32', 'fd00::/8'], ['::/0']):
             with self.subTest(allowed):
                 path = Path(TMP) / 'ks.nft'
-                path.write_text(ltm.killswitch_rules(8080, allowed))
+                path.write_text(ltm.killswitch_rules(8080, allowed) + ltm.killswitch_rules(8080, allowed, enabled=False))
                 p = subprocess.run(['unshare', '-rn', 'nft', '-c', '-f', str(path)], capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stderr)
 
@@ -308,7 +312,7 @@ class Flows(unittest.TestCase):
         if self.endpoint in self.dead:
             raise ltm.ConfigError('The VPN server did not answer.')
 
-    def fake_checks(self, connected, home_ip):
+    def fake_checks(self, connected, home_ip, killswitch_on=True):
         ok = self.endpoint is not None and self.endpoint not in self.dead
         return {'at': 0, 'level': 'ok' if ok else 'down', 'publicIp': None,
                 'checks': [{'id': 'tunnel', 'name': 'Tunnel', 'level': 'ok' if ok else 'warn', 'text': '', 'how': ''}]}
@@ -376,6 +380,77 @@ class Flows(unittest.TestCase):
                 self.assertRaisesRegex(ltm.ConfigError, 'Still connected to A'):
             self.connect('b')
         self.assertEqual((self.app.active, self.ups, self.endpoint), ('a', ups, '203.0.113.1'))
+
+    def test_killswitch_toggle_is_saved(self):
+        with mock.patch.object(ltm, 'run', lambda *a, **k: (0, '', '')):
+            self.app.api_killswitch({'on': False})
+            self.assertFalse(self.app.killswitch_on)
+            self.assertIs(ltm.read_json(ltm.STATE_FILE, {})['killswitch'], False)
+            self.app.api_killswitch({'on': True})
+        self.assertIs(ltm.read_json(ltm.STATE_FILE, {})['killswitch'], True)
+        with self.assertRaises(ltm.ConfigError):
+            self.app.api_killswitch({'on': 'no'})
+
+    def test_history_keeps_the_worst_per_slot(self):
+        slot = ltm.HISTORY_SLOT
+        with self.app.lock:
+            self.app.history.clear()
+            for at, level, fails in ((slot * 10, 'ok', ''), (slot * 10 + 5, 'leak', 'DNS'), (slot * 10 + 9, 'ok', ''),
+                                     (slot * 11, 'down', ''), (slot * (11 + ltm.HISTORY_LEN), 'ok', '')):
+                self.app._add_to_history(at, level, fails)
+        self.app._save_history()
+        self.assertEqual(sorted(self.app.history), [11 + ltm.HISTORY_LEN])  # older slots dropped after 3 hours
+        app2 = ltm.App(self.app.settings)
+        with mock.patch.object(ltm.time, 'time', lambda: slot * (11 + ltm.HISTORY_LEN)):
+            self.assertEqual(list(app2._load_history()), [11 + ltm.HISTORY_LEN])
+
+    def test_turning_the_killswitch_on_logs_no_false_warning(self):
+        with mock.patch.object(ltm, 'run', lambda *a, **k: (0, '', '')):
+            self.app.api_killswitch({'on': False})
+            self.app.api_killswitch({'on': True})
+        texts = [e['text'] for e in self.app.events]
+        self.assertTrue(any('turned on' in t for t in texts))
+        self.assertFalse(any('were missing' in t for t in texts))
+
+    def test_a_turned_off_killswitch_is_not_named_as_a_leak(self):
+        def checks(connected, home_ip, killswitch_on=True):
+            fail = lambda cid, name: {'id': cid, 'name': name, 'level': 'fail', 'text': '', 'how': ''}
+            return {'at': 1000.0, 'level': 'leak', 'publicIp': None,
+                    'checks': [fail('killswitch', 'Kill switch'), fail('dns', 'DNS')]}
+        self.app.killswitch_on = False
+        with mock.patch.object(ltm, 'leak_checks', checks):
+            self.app.run_checks()
+        self.assertEqual(self.app.history[int(1000 // ltm.HISTORY_SLOT)]['fails'], 'DNS')
+        self.assertIn('Leak detected: DNS', [e['text'] for e in self.app.events])
+
+    def test_history_survives_clock_jumps_and_bad_files(self):
+        with self.app.lock:
+            self.app.history.clear()
+            self.app._add_to_history(ltm.HISTORY_SLOT * 500, 'ok', '')    # clock was far ahead
+            self.app._add_to_history(ltm.HISTORY_SLOT * 100, 'down', '')  # then set back
+        self.assertEqual(list(self.app.history), [100])
+        for junk in ('[1, "x", {"slot": "y"}, {"level": "ok"}]', '{"a": 1}', '"text"', 'not json'):
+            ltm.HISTORY_FILE.write_text(junk)
+            self.assertEqual(self.app._load_history(), {})
+
+    def test_odd_state_file_does_not_stop_the_service(self):
+        for junk in ('[1]', '"text"', '42', 'not json'):
+            ltm.STATE_FILE.write_text(junk)
+            app = ltm.App(self.app.settings)
+            self.assertTrue(app.killswitch_on)
+            self.assertIsNone(app.active)
+
+    def test_rules_follow_the_choice_on_the_page(self):
+        loaded = []
+        fake_run = lambda cmd, stdin=None, **k: loaded.append(stdin) or (0, '', '')
+        with mock.patch.object(ltm, 'run', fake_run), mock.patch.object(ltm, 'load_killswitch', lambda: (loaded.append('file'), (True, ''))[1]):
+            ltm.write_file(ltm.STATE_FILE, '{"killswitch": false}')
+            ltm.apply_killswitch(ltm.killswitch_rules(8080, ['10.0.0.0/8']), 8080, ['10.0.0.0/8'])
+            ltm.write_file(ltm.STATE_FILE, '{"killswitch": true}')
+            ltm.apply_killswitch(ltm.killswitch_rules(8080, ['10.0.0.0/8']), 8080, ['10.0.0.0/8'])
+        self.assertNotIn('hook output', loaded[0])   # off: the off variant was loaded
+        self.assertEqual(loaded[1], 'file')          # on: the file
+        self.assertIn('hook output', ltm.KILLSWITCH_FILE.read_text())  # the file always holds the "on" rules
 
     def test_live_config_names_its_vpn(self):
         self.connect('b')

@@ -34,6 +34,13 @@
       <button class="btn sm" id="logout">Log out</button>
     </header>
 
+    <!-- Shown only while the kill switch is turned off -->
+    <div class="ks-alert" id="ks-alert" role="alert" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l10 18H2L12 3z"/><path d="M12 10v5M12 18h.01"/></svg>
+      <div><strong>Kill switch is OFF.</strong> If the VPN drops, this VM's traffic goes out directly, without the VPN.</div>
+      <button class="btn" id="ks-on">Turn kill switch on</button>
+    </div>
+
     <!-- Overall status + public IP -->
     <section class="status" id="status" data-level="idle" aria-live="polite">
       <div class="status-main">
@@ -85,7 +92,7 @@
       <ul class="checks" id="checks"></ul>
       <div class="history">
         <div class="history-head">
-          <span class="small muted">Recent checks</span>
+          <span class="small muted">Last 3 hours</span>
           <span class="small muted" id="history-summary"></span>
         </div>
         <div class="strip" id="strip"></div>
@@ -170,5 +177,6 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
+  <div class="tip" id="tip" hidden></div>
 </body>
 </html>

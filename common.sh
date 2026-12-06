@@ -151,7 +151,8 @@ sys.exit(1)
 EOF
 }
 
-killswitch_loaded() { nft list chain inet "$TABLE" output 2>/dev/null | grep -q 'policy drop'; }
+# Our firewall table is loaded: the kill switch, or (turned off on the page) just the page's protection.
+rules_loaded() { nft list chain inet "$TABLE" input >/dev/null 2>&1; }
 
 print_addresses() {
     local ip

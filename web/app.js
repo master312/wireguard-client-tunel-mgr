@@ -9,6 +9,7 @@
  *   POST /api/vpn/add {name, config, replace?, connect?}   add; or change VPN `replace` (empty config keeps it)
  *   POST /api/vpn/remove {id}                          remove (disconnects it first if it's in use)
  *   POST /api/settings {interval}
+ *   POST /api/killswitch {on}                          turn the kill switch on or off
  */
 
 const POLL_MS = 2000;
@@ -89,6 +90,8 @@ async function api(path, body) {
 
 function takeStatus(s) {
   if (!s) return;
+  // The service was upgraded while this page was open: load the matching page.
+  if (ui.status && s.version !== ui.status.version) location.reload();
   ui.status = s;
   ui.offset = s.now * 1000 - Date.now();
   ui.offline = false;
@@ -171,17 +174,21 @@ function renderStatus() {
   const s = ui.status;
   const vpn = activeVpn();
   const firstText = (l) => checksAt(l)[0]?.text || '';
+  const ksOn = s?.killswitch !== false;
+  const blocked = ksOn ? 'Until then the kill switch blocks the internet.' : 'The kill switch is OFF, so traffic goes out directly.';
   const text = {
-    ok: ['Protected', `All traffic leaves through ${vpn?.name} · kill switch on`, 'check'],
-    leak: ['Leak detected', checksAt('fail').map((c) => `${c.name}: ${c.text}`).join(' · '), 'alert'],
-    down: ['VPN not working', `${vpn?.name || 'The VPN'}: ${firstText('warn')}. The kill switch blocks all traffic, so nothing leaks.`, 'alert'],
-    none: ['No VPN', s?.vpns.length ? 'Connect a VPN below. Until then the kill switch blocks the internet.' : 'Add a VPN below to get online. Until then the kill switch blocks the internet.', 'minus'],
+    ok: ksOn ? ['Protected', `All traffic leaves through ${vpn?.name} · kill switch on`, 'check']
+      : ['VPN working', `All traffic leaves through ${vpn?.name}, but the kill switch is OFF`, 'check'],
+    leak: ['Leak detected', checksAt('fail').filter((c) => ksOn || c.id !== 'killswitch').map((c) => `${c.name}: ${c.text}`).join(' · '), 'alert'],
+    down: ['VPN not working', `${vpn?.name || 'The VPN'}: ${firstText('warn')}. ${ksOn ? 'The kill switch blocks all traffic, so nothing leaks.' : 'The kill switch is OFF!'}`, 'alert'],
+    none: ['No VPN', `${s?.vpns.length ? 'Connect a VPN below.' : 'Add a VPN below to get online.'} ${blocked}`, 'minus'],
     busy: [`Connecting to ${vpnById(s?.switching || ui.connecting)?.name || 'VPN'}…`, 'Leak checks continue once connected', 'spin'],
     stale: ['Checks have stopped', `The last check was ${s?.result ? ago(s.result.at) : ''} ago. The service may be stuck: see journalctl -u lab-tunnel-manager.`, 'alert'],
     offline: ["Can't reach Lab Tunnel Manager", 'Retrying every few seconds. Is the service running? (systemctl status lab-tunnel-manager)', 'dots'],
     idle: ['Checking…', 'Running the first leak check', 'dots'],
   }[lvl];
   $('#status').dataset.level = lvl;
+  $('#ks-alert').hidden = !s || ksOn;
   setHTML($('#status-icon'), icon(text[2]));
   $('#status-title').textContent = text[0];
   $('#status-sub').textContent = text[1];
@@ -227,7 +234,9 @@ function renderChecks() {
     <li class="check" data-level="${esc(c.level)}">
       <span class="c-icon">${icon(iconFor[c.level])}</span>
       <span class="c-name">${esc(c.name)}</span>
-      <span class="c-text">${esc(c.text)}</span>
+      <span class="c-text">${esc(c.text)}${c.id === 'killswitch' ? (s.killswitch === false
+        ? ' <button class="link" data-ks="on">Turn on</button>'
+        : ' <button class="link danger" data-ks="off">Turn off</button>') : ''}</span>
       <span class="c-how" title="How it's checked">${esc(c.how)}</span>
     </li>`).join('') : `<li class="check muted">${s.switching ? 'Waiting for the switch to finish…' : 'Waiting for the first check…'}</li>`);
 
@@ -249,16 +258,52 @@ function renderMeta() {
   $('#check-meta').textContent = parts.join(' · ');
 }
 
+/** The last 3 hours as bars of 3 minutes, each showing the worst result in it. An empty bar means no
+ *  checks ran then: the service or the VM wasn't running. */
 function renderHistory() {
-  const h = ui.status.history;
-  const label = { ok: 'all good', leak: 'leak', down: 'no connection', none: 'no VPN' };
-  const pad = '<i></i>'.repeat(Math.max(0, 60 - h.length));
-  setHTML($('#strip'), pad + h.map((e) =>
-    `<i data-level="${esc(e.level)}" title="${stamp(e.at)} · ${esc(e.fails ? `leak: ${e.fails}` : label[e.level])}"></i>`).join(''));
-  const leaks = h.filter((e) => e.level === 'leak');
-  setHTML($('#history-summary'), leaks.length
-    ? `<span class="fail-text">${leaks.length} of ${h.length} with a leak</span> · last at ${stamp(leaks[leaks.length - 1].at)}`
-    : `${h.length} check${h.length === 1 ? '' : 's'}, no leaks`);
+  const s = ui.status;
+  const size = s.historySlot;
+  if (!size || !Array.isArray(s.history)) return;
+  const bySlot = new Map(s.history.map((h) => [h.slot, h]));
+  const last = Math.floor(now() / 1000 / size);
+  const first = s.history.length ? s.history[0].slot : last;
+  const label = { ok: 'All good', leak: 'Leak', down: 'VPN not working', none: 'No VPN' };
+  const bars = [];
+  let leaks = 0;
+  let gaps = 0;
+  for (let slot = last - s.historyLen + 1; slot <= last; slot++) {
+    const h = bySlot.get(slot);
+    const when = `${clock(slot * size).slice(0, 5)}–${clock((slot + 1) * size).slice(0, 5)}`;
+    if (!h) {
+      if (slot > first && slot < last) gaps++;
+      const gap = slot > first && slot < last;
+      const why = slot < first ? 'No history yet' : gap ? 'No checks: the service or the VM was not running'
+        : 'No checks yet in these 3 minutes';
+      bars.push(`<i ${gap ? 'data-gap ' : ''}data-tip="${esc(`${when}\n${why}`)}"></i>`);
+      continue;
+    }
+    if (h.level === 'leak') leaks++;
+    const detail = h.level === 'leak' && h.fails ? `\nLeaking: ${h.fails}` : '';
+    const tip = `${when}\n${label[h.level] || h.level}${detail}\n${h.checks} check${h.checks === 1 ? '' : 's'}`;
+    bars.push(`<i data-level="${esc(h.level)}" data-tip="${esc(tip)}"></i>`);
+  }
+  setHTML($('#strip'), bars.join(''));
+  const parts = [leaks ? `<span class="fail-text">Leaks in ${leaks * size / 60} min</span>` : 'No leaks'];
+  if (gaps) parts.push(`<span class="fail-text">no checks for ${gaps * size / 60} min</span>`);
+  setHTML($('#history-summary'), parts.join(' · '));
+}
+
+/* Tooltip for the history bars: shown at once on hover (or tap), unlike the browser's own. */
+function showTip(bar) {
+  const tip = $('#tip');
+  if (!bar) { tip.hidden = true; return; }
+  tip.textContent = bar.dataset.tip;
+  tip.hidden = false;
+  const r = bar.getBoundingClientRect();
+  const w = tip.offsetWidth;
+  tip.style.left = `${Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8)}px`;
+  const above = r.top - tip.offsetHeight - 8;
+  tip.style.top = `${above >= 8 ? above : r.bottom + 8}px`;  // below the bar if there's no room above
 }
 
 function renderIfaces() {
@@ -281,7 +326,8 @@ function renderEvents() {
 function renderTab() {
   const lvl = level();
   const name = { ok: 'Protected', leak: 'LEAK', down: 'VPN not working', none: 'No VPN', busy: 'Connecting…', stale: 'Checks stopped', offline: 'Offline', idle: 'Checking…' }[lvl];
-  const tab = `${lvl === 'leak' ? '⚠ ' : ''}${name} · Lab Tunnel Manager`;
+  const ksOff = ui.status?.killswitch === false;
+  const tab = `${lvl === 'leak' || ksOff ? '⚠ ' : ''}${name}${ksOff ? ' · kill switch OFF' : ''} · Lab Tunnel Manager`;
   if (tab === ui.lastTab) return;
   ui.lastTab = tab;
   document.title = tab;
@@ -352,6 +398,18 @@ async function checkNow() {
     ui.checking = false;
     render();
   }
+}
+
+async function setKillswitch(on) {
+  if (!on && !confirm('Turn the kill switch off?\n\nThen nothing blocks this VM\'s traffic when the VPN is down: '
+    + 'if the VPN drops, everything goes out directly through your normal connection, with your real IP.')) return;
+  try {
+    takeStatus(await api('/api/killswitch', { on }));
+    toast(on ? 'Kill switch on' : 'Kill switch OFF');
+  } catch (e) {
+    if (!e.auth) toast(e.message);
+  }
+  render();
 }
 
 async function setIntervalTo(seconds) {
@@ -546,6 +604,16 @@ function bind() {
   });
   $('#vpn-msg-close').addEventListener('click', () => showMessage(''));
   $('#check-now').addEventListener('click', checkNow);
+  $('#ks-on').addEventListener('click', () => setKillswitch(true));
+  $('#checks').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-ks]');
+    if (b) setKillswitch(b.dataset.ks === 'on');
+  });
+  $('#strip').addEventListener('mouseover', (e) => showTip(e.target.closest('[data-tip]')));
+  $('#strip').addEventListener('mouseleave', () => showTip(null));
+  $('#strip').addEventListener('click', (e) => showTip(e.target.closest('[data-tip]')));  // touch screens
+  addEventListener('scroll', () => showTip(null), { passive: true });
+  document.addEventListener('click', (e) => { if (!e.target.closest('#strip')) showTip(null); });
   $('#interval').addEventListener('click', (e) => {
     const b = e.target.closest('[data-interval]');
     if (b) setIntervalTo(Number(b.dataset.interval));

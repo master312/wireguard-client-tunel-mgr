@@ -153,6 +153,15 @@ nft -f "$WORK/ks-strict.nft"
 expect "page refused outside allowed ranges" BLOCKED "" -- net 192.168.77.2 8080
 expect "loading the rules again replaces them" OK 192.168.77.2 -- vm 192.168.77.1 8000
 
+echo "Kill switch turned off on the page"
+ltm "open('$WORK/ks-off.nft', 'w').write(ltm.killswitch_rules(8080, ['10.0.0.0/8'], enabled=False))"
+nft -f "$WORK/ks-off.nft"
+expect "website reachable directly" OK 192.168.77.2 -- vm 203.0.113.10 8000
+expect "page still refused outside allowed ranges" BLOCKED "" -- net 192.168.77.2 8080
+ltm "assert ltm.killswitch_off_loaded() and not ltm.killswitch_loaded(); print('  pass  the off rules are recognised')"
+nft -f "$WORK/ks-strict.nft"
+expect "turned back on: website blocked again" BLOCKED "" -- vm 203.0.113.10 8000
+
 echo "Kill switch flushed (rules gone, table still there)"
 nft flush chain inet lab_tunnel_manager output
 ltm "assert not ltm.killswitch_loaded(); print('  pass  killswitch_loaded() notices the missing rules')"

@@ -68,8 +68,10 @@ systemctl is-enabled --quiet "$SERVICE" && run_after=1
 step "4/5 Installing it"
 # Keep everything needed to go back: the program, both units and the kill switch rules.
 install -d -m 700 "$ROLLBACK"
-cp -p "$UNITS/$SERVICE" "$UNITS/$KILLSWITCH" "$ETC/killswitch.nft" "$ROLLBACK/" \
+cp -p "$UNITS/$SERVICE" "$UNITS/$KILLSWITCH" "$ROLLBACK/" \
     || die "Could not back up the current version. Nothing was changed."
+# Missing only if someone deleted it; the new version writes it again.
+if [[ -f $ETC/killswitch.nft ]]; then cp -p "$ETC/killswitch.nft" "$ROLLBACK/" || die "Could not back up the current version. Nothing was changed."; fi
 
 rollback() {
     trap - INT TERM HUP
@@ -80,11 +82,12 @@ rollback() {
         mv "$ROLLBACK/app" "$APP"
     fi
     cp -p "$ROLLBACK/$SERVICE" "$ROLLBACK/$KILLSWITCH" "$UNITS/"
-    cp -p "$ROLLBACK/killswitch.nft" "$ETC/"
+    if [[ -f $ROLLBACK/killswitch.nft ]]; then cp -p "$ROLLBACK/killswitch.nft" "$ETC/"; fi
     systemctl daemon-reload
     nft -f "$ETC/killswitch.nft" || systemctl restart "$KILLSWITCH"
+    # The service puts back the choice made on the page (kill switch on or off) within seconds.
     if ((run_after)); then systemctl restart "$SERVICE"; fi
-    if killswitch_loaded; then echo "Kill switch: on." >&2; else echo "Kill switch: NOT loaded, check: sudo nft list ruleset" >&2; fi
+    if rules_loaded; then echo "Firewall rules: loaded." >&2; else echo "Firewall rules: NOT loaded, check: sudo nft list ruleset" >&2; fi
     rm -rf "$STAGE" "$ROLLBACK"
     die "Back on ${old:-the previous version}. Details: journalctl -u lab-tunnel-manager -n 50"
 }
@@ -106,7 +109,7 @@ trap 'rollback "interrupted"' INT TERM HUP
 upgrade || rollback "a step did not work (see above)"
 
 step "5/5 Checking that it works"
-killswitch_loaded || rollback "the kill switch is not loaded"
+rules_loaded || rollback "the firewall rules are not loaded"
 if ((run_after)); then
     wait_healthy "$port" "$new" || rollback "the new version did not answer on port $port"
     echo "Running version $new."
