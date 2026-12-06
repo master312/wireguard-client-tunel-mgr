@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lab Tunnel Manager</title>
+  <link rel="icon" id="favicon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <!-- Login -->
+  <main id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5.5c0 4.3-3 8.1-7 9.5-4-1.4-7-5.2-7-9.5V6l7-3z"/></svg>
+      <h1>Lab Tunnel Manager</h1>
+      <input type="text" name="username" value="lab-tunnel-manager" autocomplete="username" hidden>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <p class="form-error" id="login-error" role="alert"></p>
+      <button class="btn primary" type="submit">Log in</button>
+    </form>
+  </main>
+
+  <div class="wrap" id="main" hidden>
+    <header class="top">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5.5c0 4.3-3 8.1-7 9.5-4-1.4-7-5.2-7-9.5V6l7-3z"/></svg>
+        <div>
+          <h1>Lab Tunnel Manager</h1>
+          <p class="muted small" id="host">&nbsp;</p>
+        </div>
+      </div>
+      <button class="btn sm" id="logout">Log out</button>
+    </header>
+
+    <!-- Overall status + public IP -->
+    <section class="status" id="status" data-level="idle" aria-live="polite">
+      <div class="status-main">
+        <div class="status-icon" id="status-icon"></div>
+        <div>
+          <h2 id="status-title">Loading…</h2>
+          <p id="status-sub" class="status-sub">&nbsp;</p>
+        </div>
+      </div>
+      <div class="public-ip">
+        <span class="label">Public IP</span>
+        <div class="ip-row">
+          <code id="pub-ip">—</code>
+          <button class="icon-btn" id="copy-ip" title="Copy public IP" aria-label="Copy public IP">
+            <svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></svg>
+          </button>
+        </div>
+        <span class="muted small" id="pub-where">&nbsp;</span>
+      </div>
+    </section>
+
+    <!-- VPNs -->
+    <section class="card">
+      <div class="card-head">
+        <h3>VPN</h3>
+        <span class="muted small">All of this VM's internet traffic goes through the active one</span>
+      </div>
+      <div class="message" id="vpn-msg" role="alert" hidden>
+        <span id="vpn-msg-text"></span>
+        <button class="icon-btn" id="vpn-msg-close" aria-label="Dismiss">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="profiles" id="profiles"></div>
+    </section>
+
+    <!-- Leak checks -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h3>Leak checks</h3>
+          <p class="muted small" id="check-meta">&nbsp;</p>
+        </div>
+        <div class="controls">
+          <div class="seg" role="radiogroup" aria-label="Check every" id="interval"></div>
+          <button class="btn primary" id="check-now">Check now</button>
+        </div>
+      </div>
+      <ul class="checks" id="checks"></ul>
+      <div class="history">
+        <div class="history-head">
+          <span class="small muted">Recent checks</span>
+          <span class="small muted" id="history-summary"></span>
+        </div>
+        <div class="strip" id="strip"></div>
+      </div>
+    </section>
+
+    <!-- Interfaces -->
+    <section class="card">
+      <div class="card-head">
+        <h3>Network interfaces</h3>
+        <span class="muted small">Addresses on this VM</span>
+      </div>
+      <div class="table-wrap">
+        <table class="ifaces">
+          <thead><tr><th>Interface</th><th>Role</th><th>Address</th><th>State</th></tr></thead>
+          <tbody id="ifaces"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Events -->
+    <section class="card">
+      <div class="card-head"><h3>Events</h3></div>
+      <ul class="events" id="events"></ul>
+    </section>
+
+    <footer class="foot muted small" id="foot"></footer>
+  </div>
+
+  <!-- VPN details (read-only) -->
+  <dialog id="details" aria-labelledby="d-title">
+    <header class="d-head">
+      <div>
+        <h3 id="d-title"></h3>
+        <p class="muted small" id="d-sub"></p>
+      </div>
+      <button class="icon-btn" data-close aria-label="Close">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div class="d-body" id="d-body"></div>
+    <footer class="d-foot">
+      <button class="btn danger" id="d-remove">Remove</button>
+      <span class="spacer"></span>
+      <button class="btn" id="d-edit">Edit</button>
+      <button class="btn" id="d-disconnect">Disconnect</button>
+      <button class="btn primary" id="d-connect">Connect</button>
+    </footer>
+  </dialog>
+
+  <!-- Add / replace a VPN -->
+  <dialog id="editor" aria-labelledby="e-title">
+    <form id="e-form" novalidate>
+      <header class="d-head">
+        <div>
+          <h3 id="e-title">Add VPN</h3>
+          <p class="muted small" id="e-sub">Paste the WireGuard config from your provider or server, or drop the .conf file here.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="d-body" id="e-fields">
+        <label for="e-name">Name</label>
+        <input id="e-name" maxlength="40" placeholder="e.g. Paid VPN" autocomplete="off">
+        <div class="label-row">
+          <label for="e-config">Config</label>
+          <label class="link file-pick">Choose file…<input type="file" id="e-file" accept=".conf,text/plain"></label>
+        </div>
+        <textarea id="e-config" rows="13" spellcheck="false" autocomplete="off"
+          placeholder="[Interface]&#10;PrivateKey = …&#10;Address = 10.66.0.2/32&#10;DNS = 10.66.0.1&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 0.0.0.0/0, ::/0&#10;Endpoint = vpn.example.com:51820"></textarea>
+        <label class="check-row" id="e-connect-row"><input type="checkbox" id="e-connect"> Connect after saving</label>
+        <p class="form-error" id="e-error" role="alert"></p>
+      </div>
+      <div class="d-body" id="e-result" hidden></div>
+      <footer class="d-foot">
+        <span class="spacer"></span>
+        <button class="btn" type="button" data-close id="e-cancel">Cancel</button>
+        <button class="btn primary" type="submit" id="e-save">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status"></div>
+</body>
+</html>
