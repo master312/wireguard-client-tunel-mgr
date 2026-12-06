@@ -226,6 +226,19 @@ wait_for "protected after reboot" 60 st "s['result'] and s['result']['level'] ==
 check "service found the tunnel already up (no reconnect at boot)" vm 'journalctl -b -u lab-tunnel-manager -o cat --no-pager | grep -q "already up"'
 show
 
+step "Upgrade"
+check "install.sh refuses and points to upgrade.sh" bash -c "docker exec $VM bash /root/lab-tunnel-manager/install.sh </dev/null 2>&1 | grep -q upgrade.sh"
+ifindex=$(vm 'cat /sys/class/net/wg-labtunnel/ifindex')
+check "upgrade.sh (same version: a repair)" vm 'bash /root/lab-tunnel-manager/upgrade.sh'
+check "no leftovers in /opt" bash -c "! docker exec $VM ls -d /opt/lab-tunnel-manager.new /opt/lab-tunnel-manager.rollback 2>/dev/null | grep -q ."
+check "the tunnel was not restarted" vm "[ \"\$(cat /sys/class/net/wg-labtunnel/ifindex)\" = $ifindex ]"
+vm 'python3 /root/api.py login testpass123' >/dev/null
+wait_for "protected after the upgrade" 60 st "s['result'] and s['result']['level'] == 'ok'"
+vm "python3 -c \"import json; p='/etc/lab-tunnel-manager/settings.json'; s=json.load(open(p)); s['allowed']=['not-a-range']; json.dump(s, open(p+'.bad','w'))\" && cp /etc/lab-tunnel-manager/settings.json /root/settings.good && mv /etc/lab-tunnel-manager/settings.json.bad /etc/lab-tunnel-manager/settings.json"
+check "upgrade.sh refuses broken settings and changes nothing" bash -c "! docker exec $VM bash /root/lab-tunnel-manager/upgrade.sh >/dev/null 2>&1"
+vm 'cp /root/settings.good /etc/lab-tunnel-manager/settings.json'
+check "service still running after the refused upgrade" vm 'systemctl is-active lab-tunnel-manager'
+
 step "Disconnect, and remove the VPN in use"
 out=$(vm 'python3 /root/api.py disconnect')
 check "disconnected: no VPN" st "s['active'] is None and s['result']['level'] == 'none'"

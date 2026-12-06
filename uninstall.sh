@@ -39,7 +39,7 @@ if [[ -n $port ]] && command -v ufw >/dev/null && ufw status 2>/dev/null | grep 
 fi
 systemctl daemon-reload
 systemctl reset-failed lab-tunnel-manager.service lab-tunnel-manager-killswitch.service wg-quick@wg-labtunnel.service 2>/dev/null || true
-rm -rf /opt/lab-tunnel-manager
+rm -rf /opt/lab-tunnel-manager /opt/lab-tunnel-manager.new /opt/lab-tunnel-manager.rollback
 
 if ((purge)); then
     rm -rf /etc/lab-tunnel-manager /var/lib/lab-tunnel-manager

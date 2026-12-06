@@ -18,12 +18,14 @@ reaches the internet without a VPN.
 On Ubuntu 22.04 or newer:
 
 ```bash
-unzip lab-tunnel-manager-1.0.0.zip
-sudo bash lab-tunnel-manager-1.0.0/install.sh
+unzip lab-tunnel-manager-<version>.zip
+sudo bash lab-tunnel-manager-<version>/install.sh
 ```
 
 It asks for a port, which addresses may open the page, and a password, then prints the page's address.
-Run it again to update. To remove it: `sudo /opt/lab-tunnel-manager/uninstall.sh`.
+To upgrade, unpack the new release and run `sudo bash lab-tunnel-manager-<version>/upgrade.sh`. It keeps your
+settings and VPNs, and puts the previous version back if anything fails. To remove it:
+`sudo /opt/lab-tunnel-manager/uninstall.sh`.
 
 Note: right after installing, the VM only reaches the internet once you connect a VPN.
 

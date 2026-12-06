@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 # What goes into the release: the program, the page, the scripts and the README. No tests.
-FILES=(lab_tunnel_manager.py install.sh uninstall.sh README.md web/index.html web/app.js web/style.css)
-EXECUTABLE=(lab_tunnel_manager.py install.sh uninstall.sh)
+FILES=(lab_tunnel_manager.py install.sh upgrade.sh uninstall.sh common.sh README.md web/index.html web/app.js web/style.css)
+EXECUTABLE=(lab_tunnel_manager.py install.sh upgrade.sh uninstall.sh)
 
 version=$(python3 -I lab_tunnel_manager.py version | awk '{print $NF}')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Odd version: '$version'" >&2; exit 1; }

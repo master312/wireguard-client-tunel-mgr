@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 
 # Paths can be moved with environment variables (used by the tests).
 ETC_DIR = Path(os.environ.get('LAB_TUNNEL_MANAGER_ETC', '/etc/lab-tunnel-manager'))
@@ -1511,7 +1511,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == 'GET' and path in STATIC:
                 return self.static(*STATIC[path])
             if method == 'GET' and path == '/healthz':
-                return self.reply(200, {'ok': True})
+                return self.reply(200, {'ok': True, 'version': VERSION})
             if method == 'POST' and path == '/api/login':
                 return self.login()
             if not self.app.session_ok(self.cookie()):
@@ -1727,13 +1727,7 @@ def cmd_setup(args):
         print(f'  Could not reach Cloudflare ({short_error(e)}). '
               + (f'Keeping {home_ip}.' if home_ip else 'The home IP comparison will be skipped.'))
 
-    rules = killswitch_rules(port, allowed)
-    check_file = ETC_DIR / '.killswitch-check.nft'
-    write_file(check_file, rules)
-    code, _, err = run(['nft', '-c', '-f', str(check_file)], timeout=15)
-    check_file.unlink(missing_ok=True)
-    if code != 0:
-        raise SystemExit(f'The kill switch rules were rejected by nft: {err}')
+    rules = checked_rules(port, allowed)
     write_file(KILLSWITCH_FILE, rules)
     s.update(port=port, allowed=allowed, password=password, secret=secret, home_ip=home_ip)
     write_file(SETTINGS_FILE, json.dumps(s, indent=2) + '\n')
@@ -1743,6 +1737,32 @@ def cmd_setup(args):
     loaded, err = load_killswitch()
     print('Kill switch rules loaded.' if loaded else f'Could not load the kill switch rules: {err}')
     restart_service()
+    return 0 if loaded else 1
+
+
+def checked_rules(port, allowed):
+    """The kill switch rules for these settings, after nft has checked them (without loading)."""
+    try:
+        rules = killswitch_rules(port, allowed)
+    except (TypeError, ValueError) as e:
+        raise SystemExit(f'The settings have a bad port or allowed range ({e}). Fix them with: sudo lab-tunnel-manager setup')
+    code, _, err = run(['nft', '-c', '-f', '/dev/stdin'], stdin=rules, timeout=15)
+    if code != 0:
+        raise SystemExit(f'The kill switch rules were rejected by nft: {err}')
+    return rules
+
+
+def cmd_rules(args):
+    """Rebuild the kill switch rules from the saved settings and load them (used by upgrade.sh)."""
+    require_root()
+    s = load_settings()
+    rules = checked_rules(int(s['port']), s['allowed'])
+    if args.check:
+        print('Kill switch rules OK.')
+        return 0
+    write_file(KILLSWITCH_FILE, rules)
+    loaded, err = load_killswitch()
+    print('Kill switch rules written and loaded.' if loaded else f'Could not load the kill switch rules: {err}')
     return 0 if loaded else 1
 
 
@@ -1827,10 +1847,12 @@ def main(argv=None):
         '--no-apply', action='store_true', help="only save; don't reload the kill switch or restart (install.sh)")
     sub.add_parser('password', help='change the web page password')
     sub.add_parser('check', help='run the leak checks once and print them')
+    sub.add_parser('rules', help='rebuild the kill switch rules from the settings and load them').add_argument(
+        '--check', action='store_true', help='only check them, change nothing')
     sub.add_parser('version', help='print the version')
     args = parser.parse_args(argv)
     setup_logging(getattr(args, 'verbose', False))
-    commands = {'serve': cmd_serve, 'setup': cmd_setup, 'password': cmd_password, 'check': cmd_check,
+    commands = {'serve': cmd_serve, 'setup': cmd_setup, 'password': cmd_password, 'check': cmd_check, 'rules': cmd_rules,
                 'version': lambda _: print(f'Lab Tunnel Manager {VERSION}')}
     try:
         return commands[args.command](args) or 0
