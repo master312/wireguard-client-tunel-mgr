@@ -1,0 +1,20 @@
+# Release builds made by ./package.sh
+dist/
+
+# WireGuard configs and keys hold private keys: never commit them
+*.conf
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Temporary files
+*.tmp
