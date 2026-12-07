@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = '1.0.2'
+VERSION = '1.0.3'
 
 # Paths can be moved with environment variables (used by the tests).
 ETC_DIR = Path(os.environ.get('LAB_TUNNEL_MANAGER_ETC', '/etc/lab-tunnel-manager'))
@@ -83,8 +83,8 @@ RECONNECT_GRACE = 45               # s after connecting before a dead tunnel is 
 RECONNECT_EVERY = 120              # s between automatic reconnect attempts
 CONNECT_WAIT = 20                  # s a new tunnel gets to start carrying traffic
 MONITOR_STUCK = 150                # s without progress before the watchdog lets systemd restart us
-HISTORY_SLOT = 180                 # s per bar in the history strip...
-HISTORY_LEN = 60                   # ...and 60 bars: the last 3 hours
+HISTORY_SLOT = 1800                # s per bar in the history strip (30 minutes)...
+HISTORY_LEN = 60                   # ...and 60 bars: the last 30 hours
 SEVERITY = {'ok': 0, 'none': 1, 'down': 2, 'leak': 3}
 EVENTS_SHOWN = 15
 EVENTS_KEPT = 300
@@ -975,7 +975,7 @@ class App:
                 events.append(e)
         return events
 
-    # ── history: the worst result per 3-minute slot, kept for 3 hours (also across restarts) ──
+    # ── history: the worst result per 30-minute slot, kept for 30 hours (also across restarts) ──
 
     def _load_history(self):
         now = int(time.time() // HISTORY_SLOT)

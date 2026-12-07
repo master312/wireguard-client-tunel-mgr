@@ -8,7 +8,7 @@ reaches the internet without a VPN.
 - Switch between WireGuard VPNs with one click. Add them by pasting or dropping a `.conf` file.
 - Kill switch: if the VPN drops, the internet is blocked instead of leaking. The local network keeps working.
   It can be turned off on the page, which then shows a red warning until it's back on.
-- Leak checks every few seconds (public IP, DNS, IPv6), plus a "Check now" button, and a 3-hour history.
+- Leak checks every few seconds (public IP, DNS, IPv6), plus a "Check now" button, and a 30-hour history.
 - Reconnects a dead VPN by itself, and goes back to the previous VPN if a new one doesn't work.
 - Shows the VM's network interfaces and public IP.
 - Password-protected, and only reachable from the address ranges you allow.

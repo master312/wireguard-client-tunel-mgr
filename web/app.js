@@ -31,10 +31,10 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const now = () => Date.now() + ui.offset;
 const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-/** Time of day, with the date in front when it isn't today. */
-function stamp(t) {
+/** Time of day (with or without seconds), with the date in front when it isn't today. */
+function stamp(t, seconds = true) {
   const d = new Date(t * 1000);
-  if (d.toDateString() === new Date(now()).toDateString()) return clock(t);
+  if (d.toDateString() === new Date(now()).toDateString()) return seconds ? clock(t) : clock(t).slice(0, 5);
   return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${clock(t).slice(0, 5)}`;
 }
 
@@ -194,6 +194,7 @@ function renderStatus() {
   $('#status-sub').textContent = text[1];
   const pub = s?.result?.publicIp;
   $('#pub-ip').textContent = pub ? pub.ip : '—';
+  $('#pub-ip').classList.toggle('long', !!pub && pub.ip.length > 15);  // IPv6: smaller, so it fits
   $('#pub-where').textContent = pub ? `exit in ${pub.where}` : (s?.result ? 'no internet' : ' ');
   $('#copy-ip').hidden = !pub;
 }
@@ -213,8 +214,8 @@ function renderVpns() {
     else foot = `<button class="btn sm" data-connect="${esc(v.id)}" ${switching || ui.busy ? 'disabled' : ''}>Connect</button>`;
     const cls = ['profile', active && 'is-active', connecting && 'is-connecting'].filter(Boolean).join(' ');
     return `<article class="${cls}" ${active ? `data-level="${lvl}"` : ''}>
-      <div class="p-name">${esc(v.name)}</div>
-      <div class="p-meta"><span>WireGuard</span><span class="mono">${esc(v.server || 'cannot be read')}</span></div>
+      <div class="p-name" title="${esc(v.name)}">${esc(v.name)}</div>
+      <div class="p-meta"><span>WireGuard</span><span class="mono p-server" title="${esc(v.server || '')}">${esc(v.server || 'cannot be read')}</span></div>
       <div class="p-foot">${foot}<button class="link" data-details="${esc(v.id)}">Details</button></div>
     </article>`;
   });
@@ -237,7 +238,7 @@ function renderChecks() {
       <span class="c-text">${esc(c.text)}${c.id === 'killswitch' ? (s.killswitch === false
         ? ' <button class="link" data-ks="on">Turn on</button>'
         : ' <button class="link danger" data-ks="off">Turn off</button>') : ''}</span>
-      <span class="c-how" title="How it's checked">${esc(c.how)}</span>
+      <span class="c-how" title="How it's checked: ${esc(c.how)}">${esc(c.how)}</span>
     </li>`).join('') : `<li class="check muted">${s.switching ? 'Waiting for the switch to finish…' : 'Waiting for the first check…'}</li>`);
 
   const btn = $('#check-now');
@@ -258,8 +259,15 @@ function renderMeta() {
   $('#check-meta').textContent = parts.join(' · ');
 }
 
-/** The last 3 hours as bars of 3 minutes, each showing the worst result in it. An empty bar means no
- *  checks ran then: the service or the VM wasn't running. */
+/** Duration in minutes, as "45 min", "2 h" or "1 h 30 min". */
+function duration(min) {
+  const h = Math.floor(min / 60);
+  const m = Math.round(min % 60);
+  return h ? `${h} h${m ? ` ${m} min` : ''}` : `${m} min`;
+}
+
+/** The last 30 hours as bars of 30 minutes (sizes come from the service), each showing the worst
+ *  result in it. An empty bar means no checks ran then: the service or the VM wasn't running. */
 function renderHistory() {
   const s = ui.status;
   const size = s.historySlot;
@@ -273,12 +281,12 @@ function renderHistory() {
   let gaps = 0;
   for (let slot = last - s.historyLen + 1; slot <= last; slot++) {
     const h = bySlot.get(slot);
-    const when = `${clock(slot * size).slice(0, 5)}–${clock((slot + 1) * size).slice(0, 5)}`;
+    const when = `${stamp(slot * size, false)}–${clock((slot + 1) * size).slice(0, 5)}`;
     if (!h) {
-      if (slot > first && slot < last) gaps++;
-      const gap = slot > first && slot < last;
+      const gap = slot > first && slot < last;  // nothing ran although the service had been running
+      if (gap) gaps++;
       const why = slot < first ? 'No history yet' : gap ? 'No checks: the service or the VM was not running'
-        : 'No checks yet in these 3 minutes';
+        : `No checks yet in these ${duration(size / 60)}`;
       bars.push(`<i ${gap ? 'data-gap ' : ''}data-tip="${esc(`${when}\n${why}`)}"></i>`);
       continue;
     }
@@ -288,8 +296,9 @@ function renderHistory() {
     bars.push(`<i data-level="${esc(h.level)}" data-tip="${esc(tip)}"></i>`);
   }
   setHTML($('#strip'), bars.join(''));
-  const parts = [leaks ? `<span class="fail-text">Leaks in ${leaks * size / 60} min</span>` : 'No leaks'];
-  if (gaps) parts.push(`<span class="fail-text">no checks for ${gaps * size / 60} min</span>`);
+  $('#history-label').textContent = `Last ${duration(s.historyLen * size / 60)} · ${duration(size / 60)} per bar`;
+  const parts = [leaks ? `<span class="fail-text">Leaks in ${leaks} of ${s.historyLen} bars</span>` : 'No leaks'];
+  if (gaps) parts.push(`<span class="fail-text">no checks for ${duration(gaps * size / 60)}</span>`);
   setHTML($('#history-summary'), parts.join(' · '));
 }
 
