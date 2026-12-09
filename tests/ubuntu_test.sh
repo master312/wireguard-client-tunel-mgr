@@ -183,6 +183,20 @@ check "server sees the VM's traffic" srv '[ "$(wg show wg0 transfer | cut -f2)" 
 wait_for "status: protected" 30 st "s['result'] and s['result']['level'] == 'ok'"
 show
 
+step "The VPN provider refuses HTTPS to public DNS servers (some do, to stop DNS-over-HTTPS)"
+srv 'nft add table ip blockdoh && nft add chain ip blockdoh refuse443 "{ type filter hook forward priority 0; }"
+     nft add rule ip blockdoh refuse443 ip daddr "{ 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4 }" tcp dport 443 reject with tcp reset'
+check "1.1.1.1 is refused through the tunnel" bash -c "! docker exec $VM curl -s -m 5 https://1.1.1.1/cdn-cgi/trace"
+check "other sites still work" vm 'curl -sf -m 10 https://cloudflare.com/cdn-cgi/trace'
+vm 'python3 /root/api.py check' >/dev/null
+check "still protected: another service tells the public IP" st "s['result']['level'] == 'ok' and s['result']['publicIp'] and [c['how'] for c in s['result']['checks'] if c['id'] == 'ip'] != ['1.1.1.1/cdn-cgi/trace']"
+out=$(vm 'python3 /root/api.py connect home-server')
+check "reconnecting works (no false 'no internet traffic')" bash -c '! grep -q "\"error\"" <<<"$1"' _ "$out"
+check "protected after reconnecting" st "s['result']['level'] == 'ok' and s['events'][0]['text'].startswith('Reconnected to')"
+show
+srv 'nft delete table ip blockdoh'
+check "1.1.1.1 reachable again" vm 'curl -sf -m 10 https://1.1.1.1/cdn-cgi/trace'
+
 step "Break things"
 vm 'ip link delete wg-labtunnel'
 wait_for "tunnel gone noticed (no connection, not a leak)" 20 st "s['result']['level'] == 'down'"
@@ -191,6 +205,8 @@ wait_for "reconnected by itself" 200 st "s['result']['level'] == 'ok'"
 
 vm 'nft delete table inet lab_tunnel_manager'
 wait_for "deleted kill switch restored" 15 vm 'nft list table inet lab_tunnel_manager'
+vm 'nft flush chain inet lab_tunnel_manager forward'
+wait_for "flushed rules for containers restored" 15 vm 'nft list chain inet lab_tunnel_manager forward | grep -q admin-prohibited'
 
 vm 'kill -9 $(systemctl show -p MainPID --value lab-tunnel-manager)'
 check "tunnel stays up while the service is down" vm 'curl -sf -m 10 https://1.1.1.1/cdn-cgi/trace'
@@ -240,6 +256,9 @@ vm 'cp /root/settings.good /etc/lab-tunnel-manager/settings.json'
 check "service still running after the refused upgrade" vm 'systemctl is-active lab-tunnel-manager'
 
 step "Disconnect, and remove the VPN in use"
+# Docker's built-in DNS (127.0.0.11) answers from outside this container, so around its kill switch.
+# Use a DNS server on the internet, like a real VM does: then lookups without a VPN meet the kill switch.
+vm 'echo "nameserver 9.9.9.9" > /etc/resolv.conf'
 out=$(vm 'python3 /root/api.py disconnect')
 check "disconnected: no VPN" st "s['active'] is None and s['result']['level'] == 'none'"
 check "tunnel unit disabled" bash -c "! docker exec $VM systemctl is-enabled wg-quick@wg-labtunnel"

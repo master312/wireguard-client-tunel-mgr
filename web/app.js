@@ -180,7 +180,7 @@ function renderStatus() {
     ok: ksOn ? ['Protected', `All traffic leaves through ${vpn?.name} · kill switch on`, 'check']
       : ['VPN working', `All traffic leaves through ${vpn?.name}, but the kill switch is OFF`, 'check'],
     leak: ['Leak detected', checksAt('fail').filter((c) => ksOn || c.id !== 'killswitch').map((c) => `${c.name}: ${c.text}`).join(' · '), 'alert'],
-    down: ['VPN not working', `${vpn?.name || 'The VPN'}: ${firstText('warn')}. ${ksOn ? 'The kill switch blocks all traffic, so nothing leaks.' : 'The kill switch is OFF!'}`, 'alert'],
+    down: ['VPN not working', `${vpn?.name || 'The VPN'}: ${firstText('warn')}. ${ksOn ? 'The kill switch lets nothing out except through the tunnel, so nothing leaks.' : 'The kill switch is OFF!'}`, 'alert'],
     none: ['No VPN', `${s?.vpns.length ? 'Connect a VPN below.' : 'Add a VPN below to get online.'} ${blocked}`, 'minus'],
     busy: [`Connecting to ${vpnById(s?.switching || ui.connecting)?.name || 'VPN'}…`, 'Leak checks continue once connected', 'spin'],
     stale: ['Checks have stopped', `The last check was ${s?.result ? ago(s.result.at) : ''} ago. The service may be stuck: see journalctl -u lab-tunnel-manager.`, 'alert'],
@@ -195,7 +195,7 @@ function renderStatus() {
   const pub = s?.result?.publicIp;
   $('#pub-ip').textContent = pub ? pub.ip : '—';
   $('#pub-ip').classList.toggle('long', !!pub && pub.ip.length > 15);  // IPv6: smaller, so it fits
-  $('#pub-where').textContent = pub ? `exit in ${pub.where}` : (s?.result ? 'no internet' : ' ');
+  $('#pub-where').textContent = pub ? (pub.where ? `exit in ${pub.where}` : ' ') : (s?.result ? 'no internet' : ' ');
   $('#copy-ip').hidden = !pub;
 }
 

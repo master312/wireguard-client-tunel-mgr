@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = '1.0.3'
+VERSION = '1.0.4'
 
 # Paths can be moved with environment variables (used by the tests).
 ETC_DIR = Path(os.environ.get('LAB_TUNNEL_MANAGER_ETC', '/etc/lab-tunnel-manager'))
@@ -76,6 +76,19 @@ SO_MARK = getattr(socket, 'SO_MARK', 36)
 
 CHECK_IP4 = '1.1.1.1'
 CHECK_IP6 = '2606:4700:4700::1111'
+# Services that answer with the public IP a request comes from, asked in this order until one
+# answers. Several, and of different kinds, because any one of them can be out of reach through a
+# VPN that works fine: some providers refuse HTTPS to public DNS servers such as 1.1.1.1.
+# Each is (server, path); the server is an IP address (needs no DNS) or a name.
+IP_SERVICES = (
+    (CHECK_IP4, '/cdn-cgi/trace'),
+    ('cloudflare.com', '/cdn-cgi/trace'),
+    ('checkip.amazonaws.com', '/'),
+)
+IP_BUDGET = 10                     # s for all of them together, when none answers
+IP_REMEMBER = 600                  # s the one that answered is asked first; then from the top again
+# DNS-over-HTTPS servers reached by IP address (Cloudflare, Google); both answer in the same JSON.
+DOH_SERVERS = (('1.1.1.1', '/dns-query'), ('8.8.8.8', '/resolve'))
 DNS_PROBE = 'whoami.akamai.net'    # answers with the IP of the DNS server that asked for it
 INTERVALS = (5, 10, 30, 60)
 HANDSHAKE_STALE = 200              # s. WireGuard re-handshakes every 2 min while traffic flows.
@@ -168,11 +181,19 @@ def read_json(path, default):
 
 
 def is_ip(text):
+    """A plain IPv4 or IPv6 address. Not one with a scope ("fe80::1%eth0"): Python accepts any
+    text after the %, and these addresses end up in the tunnel's config."""
     try:
         ipaddress.ip_address(text)
-        return True
+        return isinstance(text, str) and '%' not in text
     except ValueError:
         return False
+
+
+def clip(text):
+    """The start of a config line, for an error message: never enough of it to give away a key."""
+    word = (text.split() or [''])[0]
+    return word if len(word) <= 16 else word[:16] + '…'
 
 
 def ago(seconds):
@@ -227,29 +248,30 @@ def sd_notify(message):
 # ───────────────────────────── network probes ─────────────────────────────
 
 class _HTTPS(http.client.HTTPSConnection):
-    """HTTPS to an IP address. With a mark, the request leaves outside the tunnel, like
-    WireGuard's own packets (only used to look up VPN server names and the home IP)."""
+    """HTTPS to an IP address; with a name, to the site of that name at that address (the
+    certificate must then be the name's). With a mark, the request leaves outside the tunnel,
+    like WireGuard's own packets (only used to look up VPN server names and the home IP)."""
 
-    def __init__(self, ip, mark, timeout):
-        super().__init__(ip, 443, timeout=timeout, context=ssl.create_default_context())
-        self._mark = mark
+    def __init__(self, ip, mark, timeout, name=None):
+        super().__init__(name or ip, 443, timeout=timeout, context=ssl.create_default_context())
+        self._ip, self._mark = ip, mark
 
     def connect(self):
-        family = socket.AF_INET6 if ':' in self.host else socket.AF_INET
+        family = socket.AF_INET6 if ':' in self._ip else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
         try:
             if self._mark:
                 sock.setsockopt(socket.SOL_SOCKET, SO_MARK, self._mark)
             sock.settimeout(self.timeout)
-            sock.connect((self.host, self.port))
+            sock.connect((self._ip, self.port))
             self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
             raise
 
 
-def https_get(ip, path, headers=None, mark=None, timeout=5):
-    conn = _HTTPS(ip, mark, timeout)
+def https_get(ip, path, headers=None, mark=None, timeout=5, name=None):
+    conn = _HTTPS(ip, mark, timeout, name)
     try:
         conn.request('GET', path, headers={'User-Agent': f'lab-tunnel-manager/{VERSION}', **(headers or {})})
         resp = conn.getresponse()
@@ -261,18 +283,31 @@ def https_get(ip, path, headers=None, mark=None, timeout=5):
         conn.close()
 
 
-def trace(ip, mark=None, timeout=5):
-    """Cloudflare's trace page: the public IP and country a request comes from."""
-    start = time.monotonic()
-    body = https_get(ip, '/cdn-cgi/trace', mark=mark, timeout=timeout)
-    data = dict(line.split('=', 1) for line in body.splitlines() if '=' in line)
-    if not is_ip(data.get('ip', '')):
-        raise OSError(0, 'unexpected answer from Cloudflare')
-    return {'ip': data['ip'], 'loc': data.get('loc', '?'), 'ms': round((time.monotonic() - start) * 1000)}
+def doh(host, mark=None, qtypes=(('A', 1), ('AAAA', 28))):
+    """Addresses of a name, asked by DNS-over-HTTPS; [] if it has none.
+    Raises OSError when none of the DOH_SERVERS could be asked."""
+    last = 'no answer'
+    for server, path in DOH_SERVERS:
+        try:
+            for qtype, rtype in qtypes:
+                body = https_get(server, f'{path}?name={quote(host)}&type={qtype}',
+                                 {'Accept': 'application/dns-json'}, mark=mark, timeout=4)
+                reply = json.loads(body)
+                if not isinstance(reply, dict) or reply.get('Status') not in (0, 3):  # 3: no such name
+                    raise OSError(0, 'the DNS server could not answer')
+                answers = reply.get('Answer')
+                ips = [a['data'] for a in answers if isinstance(a, dict) and a.get('type') == rtype
+                       and is_ip(a.get('data'))] if isinstance(answers, list) else []
+                if ips:
+                    return ips
+            return []  # this server answered: the name has no address
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            last = short_error(e)  # this server isn't reachable this way; ask the next one
+    raise OSError(0, last)
 
 
 def resolve_host(host):
-    """IP address for a VPN server name, using Cloudflare DNS-over-HTTPS.
+    """IP address for a VPN server name, using DNS-over-HTTPS.
 
     Asks through the tunnel first (when one is up). Otherwise it asks outside the tunnel
     with WireGuard's mark: with the kill switch on and no tunnel, that's the only way out.
@@ -281,18 +316,74 @@ def resolve_host(host):
         return host
     last = 'no answer'
     for mark in (None, FWMARK):
-        for qtype, rtype in (('A', 1), ('AAAA', 28)):
-            try:
-                body = https_get(CHECK_IP4, f'/dns-query?name={quote(host)}&type={qtype}',
-                                 {'Accept': 'application/dns-json'}, mark=mark, timeout=4)
-                answers = json.loads(body).get('Answer') or []
-            except (OSError, ValueError, http.client.HTTPException) as e:
-                last = short_error(e)
-                break  # this way out isn't working; try the next one
-            ips = [a.get('data') for a in answers if a.get('type') == rtype and is_ip(a.get('data', ''))]
-            if ips:
-                return ips[0]
+        try:
+            ips = doh(host, mark)
+        except OSError as e:
+            last = short_error(e)
+            continue  # this way out isn't working; try the next one
+        if ips:
+            return ips[0]
     raise ConfigError(f'Could not look up the VPN server "{host}" ({last}).')
+
+
+def lookup(name, mark=None, timeout=4):
+    """An IPv4 address of a name. Without a mark it comes from the system resolver, as for any
+    program on this VM (so through the VPN's DNS when one is up). With a mark it's asked by
+    DNS-over-HTTPS outside the tunnel. Raises OSError."""
+    if mark:
+        ips = doh(name, mark, (('A', 1),))
+    else:
+        code, out, _ = run(['resolvectl', 'query', '-4', '--legend=no', name], timeout=timeout)
+        found = re.findall(r'(?:^|[\s:])(\d+\.\d+\.\d+\.\d+)(?=[\s%]|$)', out, re.M) if code == 0 else []
+        ips = [ip for ip in found if is_ip(ip)]
+    if not ips:
+        raise OSError(0, f'could not look up {name}')
+    return ips[0]
+
+
+def ask_ip(server, path, mark=None, timeout=5):
+    """Ask one service which public IP a request comes from. Returns {ip, loc, ms, to, by}: `loc`
+    is the country (only Cloudflare's trace page tells; '' otherwise), `to` the address the
+    request went to and `by` the service that answered."""
+    asked = time.monotonic()
+    to, name = (server, None) if is_ip(server) else (lookup(server, mark, min(timeout, 4)), server)
+    start = time.monotonic()
+    body = https_get(to, path, mark=mark, timeout=max(1.0, timeout - (start - asked)), name=name)
+    data = dict(line.split('=', 1) for line in body.splitlines() if '=' in line)
+    ip = data.get('ip', body).strip()
+    if not is_ip(ip):
+        raise OSError(0, f'unexpected answer from {server}')
+    return {'ip': ip, 'loc': data.get('loc', ''), 'ms': round((time.monotonic() - start) * 1000),
+            'to': to, 'by': f'{server}{path}'.rstrip('/')}
+
+
+# The one of IP_SERVICES that is asked first, and until when (monotonic clock): the one that
+# answered when an earlier one didn't, so a blocked one isn't tried again at every check.
+_asked_first = (0, 0.0)
+
+
+def public_ip(mark=None, budget=IP_BUDGET):
+    """The public IP this VM's traffic comes from, from the first of IP_SERVICES that answers:
+    {ip, loc, ms, to, by}. Raises OSError, saying why, when none answers within `budget` seconds.
+    With a mark the question leaves outside the tunnel (only used for the home IP)."""
+    global _asked_first
+    first = _asked_first[0] if not mark and time.monotonic() < _asked_first[1] else 0
+    deadline = time.monotonic() + budget
+    errors = []
+    for server, path in IP_SERVICES[first:] + IP_SERVICES[:first]:
+        left = deadline - time.monotonic()
+        if errors and left < 1:
+            break
+        try:
+            answer = ask_ip(server, path, mark, timeout=min(5.0, max(1.0, left)))
+        except Exception as e:  # blocked, down or not answering: the next one may still work
+            errors.append(short_error(e))
+            log.debug('%s did not tell the public IP: %s', server, errors[-1])
+            continue
+        if errors and not mark:  # not the one asked first: ask this one first for a while
+            _asked_first = (IP_SERVICES.index((server, path)), time.monotonic() + IP_REMEMBER)
+        return answer
+    raise OSError(0, ', '.join(dict.fromkeys(errors)) or 'no answer')
 
 
 def ip_json(*args):
@@ -350,11 +441,14 @@ def dns_probe():
 
 
 def killswitch_loaded():
-    """The kill switch is in place: its output chain drops by default and still has its rules
-    (a flushed chain would block the LAN too, so that counts as missing and gets reloaded)."""
-    code, out, _ = run(['nft', 'list', 'chain', 'inet', NFT_TABLE, 'output'], timeout=5)
+    """The kill switch is in place: its output chain drops by default, and the output, forward
+    (containers) and input chains still have their rules. A flushed or deleted chain counts as
+    missing, so the rules get loaded again."""
+    code, out, _ = run(['nft', 'list', 'table', 'inet', NFT_TABLE], timeout=5)
     return (code == 0 and re.search(r'hook output .*policy drop', out) is not None
-            and f'oifname "{IFACE}" accept' in out and 'admin-prohibited' in out)
+            and 'hook forward' in out and 'hook input' in out
+            and out.count(f'oifname "{IFACE}" accept') >= 2 and out.count('admin-prohibited') >= 2
+            and out.count(f'iifname "{IFACE}" ct state new drop') >= 2)
 
 
 def killswitch_off_loaded():
@@ -436,12 +530,12 @@ def leak_checks(connected, home_ip, killswitch_on=True):
     else:
         add('killswitch', 'Kill switch', 'fail', 'OFF: traffic could leave without the VPN', how)
 
-    # Tunnel and public IP. The request to Cloudflare goes first: it also makes WireGuard
+    # Tunnel and public IP. The request for the public IP goes first: it also makes WireGuard
     # renew its session if it was idle, so the handshake age read after it is fresh.
     up = link_exists(IFACE)
     dev = route_dev(CHECK_IP4)
     try:
-        t, err = trace(CHECK_IP4), None
+        t, err = public_ip(), None
     except Exception as e:  # any failure here means "no internet", which is a result, not a crash
         t, err = None, short_error(e)
     hs = handshake_age() if up else None
@@ -460,17 +554,18 @@ def leak_checks(connected, home_ip, killswitch_on=True):
     else:
         add('tunnel', 'Tunnel', 'ok', f'VPN server answered {ago(hs)} ago', how)
 
-    how = f'{CHECK_IP4}/cdn-cgi/trace'
+    how = t['by'] if t else ' · '.join(server for server, _ in IP_SERVICES)
     public = None
     if t:
         public = {'ip': t['ip'], 'where': t['loc']}
         if home_ip and t['ip'] == home_ip:
             add('ip', 'Public IP', 'fail', f'{t["ip"]} is your home IP: traffic is leaving without the VPN', how)
-        elif dev != IFACE:
+        elif route_dev(t['to']) != IFACE:  # the route of the request that was answered
             add('ip', 'Public IP', 'fail', f'Reached the internet outside the tunnel as {t["ip"]}', how)
         else:
+            where = f' · exit in {t["loc"]}' if t['loc'] else ''
             extra = ' · not your home IP' if home_ip else ''
-            add('ip', 'Public IP', 'ok', f'{t["ip"]} · exit in {t["loc"]} · {t["ms"]} ms{extra}', how)
+            add('ip', 'Public IP', 'ok', f'{t["ip"]}{where} · {t["ms"]} ms{extra}', how)
     elif connected:
         add('ip', 'Public IP', 'warn', f'No internet through the VPN ({err})', how)
     else:
@@ -497,7 +592,7 @@ def leak_checks(connected, home_ip, killswitch_on=True):
     how = f'[{CHECK_IP6}]/cdn-cgi/trace'
     dev6 = route_dev(CHECK_IP6)
     try:
-        t6 = trace(CHECK_IP6, timeout=4)
+        t6 = ask_ip(CHECK_IP6, '/cdn-cgi/trace', timeout=4)
     except Exception:  # unreachable is the expected, safe outcome
         t6 = None
     if not t6:
@@ -583,14 +678,14 @@ def parse_wg(text):
         if line.startswith('['):
             name = line[1:-1].strip().lower() if line.endswith(']') else ''
             if name not in SECTION_KEYS:
-                raise ConfigError(f'Line {n}: "{line}" is not [Interface] or [Peer].')
+                raise ConfigError(f'Line {n}: "{clip(line)}" is not [Interface] or [Peer].')
             sections.append((name, {}))
             continue
         label, eq, value = line.partition('=')
         label, value = label.strip(), value.strip()
         key = label.lower()
         if not eq or not key:
-            raise ConfigError(f'Line {n}: expected "Name = value", got "{line}".')
+            raise ConfigError(f'Line {n}: expected "Name = value", got "{clip(line)}".')
         if not sections:
             raise ConfigError(f'Line {n}: settings must come after [Interface] or [Peer].')
         if key in REMOVED_KEYS:
@@ -599,7 +694,7 @@ def parse_wg(text):
             continue
         section, values = sections[-1]
         if key not in SECTION_KEYS[section]:
-            raise ConfigError(f'Line {n}: unknown setting "{label}" in [{section.capitalize()}].')
+            raise ConfigError(f'Line {n}: unknown setting "{clip(label)}" in [{section.capitalize()}].')
         if not value:
             continue  # "DNS =" means no DNS, like wg-quick
         if key in values and key not in MULTI_KEYS:
@@ -629,16 +724,18 @@ def parse_wg(text):
         if key not in d:
             return None
         v = d[key][0]
-        if not v.isdigit() or not low <= int(v) <= high:
+        if not re.fullmatch(r'[0-9]{1,6}', v) or not low <= int(v) <= high:
             raise ConfigError(f'{label} must be a number from {low} to {high}.')
         return int(v)
 
     addresses = []
     for a in listed(iface, 'address'):
         try:
+            if '%' in a:
+                raise ValueError(a)
             addresses.append(str(ipaddress.ip_interface(a)))
         except ValueError:
-            raise ConfigError(f'Address "{a}" is not a valid address like 10.66.0.2/32.') from None
+            raise ConfigError(f'Address "{clip(a)}" is not a valid address like 10.66.0.2/32.') from None
     if not addresses:
         raise ConfigError('Address in [Interface] is missing.')
 
@@ -951,11 +1048,12 @@ class App:
         self.interfaces = []
         self.lan = ''
         self.live = None
-        self.connected_at = time.time()
-        self.last_reconnect = 0.0
+        # These three are on the monotonic clock: setting the VM's clock must not stop the checks.
+        self.connected_at = time.monotonic()
+        self.last_reconnect = float('-inf')
+        self.next_check = 0.0
         self.last_level = None
         self.last_fails = ''
-        self.next_check = 0.0
         self.killswitch_ok = None
         self.beat = time.monotonic()        # the monitor's last sign of life, for the watchdog
 
@@ -1088,7 +1186,7 @@ class App:
             self.guard(self.reconcile)
         while True:
             self.beat = time.monotonic()
-            if time.time() >= self.next_check and self.op_lock.acquire(blocking=False):
+            if time.monotonic() >= self.next_check and self.op_lock.acquire(blocking=False):
                 try:
                     self.guard(self.run_checks)
                     self.guard(self.auto_reconnect)
@@ -1163,15 +1261,16 @@ class App:
                     log.error('Could not write %s: %s', KILLSWITCH_FILE, e)
             else:
                 err = err2 or err
-        if loaded and not toggled:
-            self.event('warn', 'The kill switch rules were missing and have been loaded again.')
+        if loaded:
+            if not toggled:
+                self.event('warn', 'The kill switch rules were missing and have been loaded again.')
         elif self.killswitch_ok is not False:  # say it once, not every 2 seconds
             log.error('Could not load the kill switch: %s', err)
         self.killswitch_ok = loaded
 
     def run_checks(self):
         """Run the leak checks and refresh everything shown on the page. Caller holds op_lock."""
-        self.next_check = time.time() + self.interval
+        self.next_check = time.monotonic() + self.interval
         self.refresh_vpns()
         with self.lock:
             active, ks_on = self.active, self.killswitch_on
@@ -1208,7 +1307,7 @@ class App:
         if not active or not result:
             return
         tunnel = next(c for c in result['checks'] if c['id'] == 'tunnel')
-        now = time.time()
+        now = time.monotonic()
         if tunnel['level'] == 'ok' or now - self.connected_at < RECONNECT_GRACE \
                 or now - self.last_reconnect < RECONNECT_EVERY:
             return
@@ -1273,6 +1372,8 @@ class App:
                         message = (f'Could not connect to {name}: {e} Going back to {back_name} did not '
                                    'work either; Lab Tunnel Manager keeps trying it.')
                 else:
+                    if not touched and live_vpn_id() not in (None, vid):
+                        tunnel_down()  # another VPN's tunnel must not keep running under this one's name
                     self.set_active(vid)
                     message = f'Could not connect to {name}: {e} Lab Tunnel Manager will keep trying.'
                 if why == 'auto':
@@ -1281,7 +1382,7 @@ class App:
                     self.event('fail', message)
                 raise ConfigError(message) from None
             self.set_active(vid)
-            self.connected_at = time.time()
+            self.connected_at = time.monotonic()
             self.event('ok', {'switch': f'Connected to {name}', 'reconnect': f'Reconnected to {name}',
                               'start': f'Connected to {name} after a restart',
                               'auto': f'{name} stopped working and was reconnected'}[why])
@@ -1336,7 +1437,7 @@ class App:
         return {'id': v['id'], 'name': v['name'], 'server': f'{c.host}:{c.port}', 'settings': settings,
                 'live': self.live if v['id'] == self.active else None, 'file': str(vpn_file(v['id']))}
 
-    def locked(self, fn, wait=30):  # a check run takes up to ~20 s when the tunnel is broken
+    def locked(self, fn, wait=30):  # a check run takes up to ~25 s when the tunnel is broken
         if not self.op_lock.acquire(timeout=wait):
             raise ConfigError('Another change is still running. Try again in a moment.')
         try:
@@ -1471,7 +1572,7 @@ class App:
             raise ConfigError('Unknown interval.')
         with self.lock:
             self.interval = interval
-            self.next_check = (self.result['at'] if self.result else 0) + interval
+            self.next_check = min(self.next_check, time.monotonic() + interval)  # sooner, never later
         self.save_state()
         self.wake.set()
         return self.status()
@@ -1505,7 +1606,7 @@ class App:
 
     def session_ok(self, token):
         expires, _, sig = (token or '').partition('.')
-        return (expires.isdigit() and int(expires) > time.time()
+        return (re.fullmatch(r'[0-9]{1,12}', expires) is not None and int(expires) > time.time()
                 and hmac.compare_digest(sig.encode(), self._sign(int(expires)).encode()))
 
 
@@ -1571,7 +1672,7 @@ def unit_error(since):
 
 def wait_tunnel(seconds=CONNECT_WAIT):
     """Wait until the new tunnel carries traffic: the server answers (handshake) and a request
-    to Cloudflare goes through it. A handshake alone isn't enough: a server with a wrong
+    for the public IP goes through it. A handshake alone isn't enough: a server with a wrong
     Address or no NAT answers handshakes but passes nothing."""
     deadline = time.monotonic() + seconds
     err = 'no answer'
@@ -1580,8 +1681,7 @@ def wait_tunnel(seconds=CONNECT_WAIT):
         if left <= 0:
             break
         try:
-            trace(CHECK_IP4, timeout=min(5.0, max(1.0, left)))
-            if route_dev(CHECK_IP4) == IFACE:
+            if route_dev(public_ip(budget=left)['to']) == IFACE:
                 return
             err = 'traffic is not routed into the tunnel'
         except Exception as e:  # the tunnel isn't ready yet, or isn't working
@@ -1859,11 +1959,11 @@ def cmd_setup(args):
 
     print('\nLooking up your home IP, to recognise it if it ever leaks...')
     try:
-        home_ip = trace(CHECK_IP4, mark=FWMARK)['ip']
+        home_ip = public_ip(mark=FWMARK)['ip']
         print(f'  {home_ip}')
     except Exception as e:
         home_ip = s.get('home_ip')
-        print(f'  Could not reach Cloudflare ({short_error(e)}). '
+        print(f'  Could not find it out ({short_error(e)}). '
               + (f'Keeping {home_ip}.' if home_ip else 'The home IP comparison will be skipped.'))
 
     rules = checked_rules(port, allowed)

@@ -166,6 +166,10 @@ echo "Kill switch flushed (rules gone, table still there)"
 nft flush chain inet lab_tunnel_manager output
 ltm "assert not ltm.killswitch_loaded(); print('  pass  killswitch_loaded() notices the missing rules')"
 nft -f "$WORK/ks-strict.nft"
+ltm "assert ltm.killswitch_loaded()"
+nft flush chain inet lab_tunnel_manager forward
+ltm "assert not ltm.killswitch_loaded(); print('  pass  killswitch_loaded() notices the missing rules for containers')"
+nft -f "$WORK/ks-strict.nft"
 
 echo "Kill switch removed"
 nft delete table inet lab_tunnel_manager

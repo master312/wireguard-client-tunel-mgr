@@ -1,5 +1,6 @@
 """Unit tests for lab_tunnel_manager.py. Run from the project folder: python3 -m unittest -v"""
 import base64
+import contextlib
 import http.client
 import ipaddress
 import os
@@ -26,6 +27,7 @@ def tearDownModule():
 KEY1 = base64.b64encode(bytes(range(32))).decode()
 KEY2 = base64.b64encode(bytes(range(1, 33))).decode()
 KEY3 = base64.b64encode(bytes(range(2, 34))).decode()
+REFUSED = ConnectionRefusedError(111, 'Connection refused')  # what a VPN that blocks a service answers
 
 PROVIDER_CONF = f"""\ufeff# Provider config, Windows line endings\r
 [Interface]\r
@@ -153,12 +155,24 @@ class ParseConfig(unittest.TestCase):
             'is not [Interface] or [Peer]': conf().replace('[Peer]', '[Wat]'),
             'expected "Name = value"': conf().replace('[Peer]', 'just some words\n[Peer]'),
             'too long': 'x' * 40_000,
+            'Address "fe80::1%$(reboot…"': conf(Address='fe80::1%$(reboot)/64'),   # Python accepts any scope id
+            'DNS entry "fe80::1%eth0"': conf(DNS='fe80::1%eth0'),
+            'MTU must be a number': conf(MTU='²'),                                 # a digit that int() can't read
         }
         for expected, text in cases.items():
             with self.subTest(expected):
                 with self.assertRaises(ltm.ConfigError) as ctx:
                     ltm.parse_wg(text)
                 self.assertIn(expected, str(ctx.exception))
+
+    def test_errors_never_show_a_whole_key(self):
+        for text in (conf().replace(f'PrivateKey = {KEY1}', f'PrivateKey: {KEY1}'),   # "unknown setting"
+                     conf().replace(f'PrivateKey = {KEY1}', KEY1),                    # the key alone on a line
+                     conf().replace(f'PrivateKey = {KEY1}', f'PrivateKey {KEY1[:-1]}'),  # no "=" at all
+                     conf().replace('[Peer]', f'[{KEY1}')):
+            with self.subTest(text), self.assertRaises(ltm.ConfigError) as ctx:
+                ltm.parse_wg(text)
+            self.assertNotIn(KEY1[:20], str(ctx.exception))
 
     def test_render_round_trip(self):
         c, _ = ltm.parse_wg(PROVIDER_CONF)
@@ -248,6 +262,8 @@ class Access(unittest.TestCase):
         self.assertFalse(self.app.session_ok(f'{expires}.{"0" * len(sig)}'))
         self.assertFalse(self.app.session_ok('1.abc'))                       # expired
         self.assertFalse(self.app.session_ok('') or self.app.session_ok('ü.ü'))
+        for odd in ('².x', '9' * 5000 + '.x', '١٢٣.x', '-1.x'):  # digits that int() can't or shouldn't read
+            self.assertFalse(self.app.session_ok(odd))
 
 
 class KillSwitch(unittest.TestCase):
@@ -264,6 +280,25 @@ class KillSwitch(unittest.TestCase):
         self.assertIn('ip saddr { 192.168.50.0/24 } tcp dport 8080 accept', off)
         self.assertIn('udp sport 68 udp dport 67 accept', rules)
         self.assertNotIn('udp dport { 67', rules)
+
+    def test_loaded_means_all_three_chains(self):
+        # as `nft list table` prints the rules (it drops "type" from the reject, and names the priority)
+        listed = ltm.killswitch_rules(8080, ['192.168.50.0/24']).split('delete table')[1].replace(
+            'priority 0;', 'priority filter;').replace('icmpx type admin-prohibited', 'icmpx admin-prohibited')
+        cases = {
+            'whole': (listed, True),
+            'forward chain flushed': (listed.replace('\t\toifname "wg-labtunnel" accept\n\t\tct direction reply accept', ''), False),
+            'forward chain emptied': (listed[:listed.index('chain forward')] + 'chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t}\n'
+                                      + listed[listed.index('\tchain input'):], False),
+            'input chain gone': (listed[:listed.index('\tchain input')] + '}\n', False),
+            'output chain flushed': (listed[:listed.index('oifname "lo"')] + listed[listed.index('\tchain forward'):], False),
+            'policy accept': (listed.replace('policy drop', 'policy accept'), False),
+        }
+        for name, (out, want) in cases.items():
+            with self.subTest(name), mock.patch.object(ltm, 'run', lambda *a, **k: (0, out, '')):
+                self.assertIs(ltm.killswitch_loaded(), want)
+        with mock.patch.object(ltm, 'run', lambda *a, **k: (1, '', 'No such file or directory')):
+            self.assertFalse(ltm.killswitch_loaded())
 
     @unittest.skipUnless(shutil.which('nft') and shutil.which('unshare'), 'needs nft and unshare')
     def test_nft_accepts_rules(self):
@@ -320,6 +355,10 @@ class Flows(unittest.TestCase):
     def connect(self, vid):
         return self.app.api_connect({'id': vid})
 
+    @staticmethod
+    def no_dns(host):
+        raise ltm.ConfigError('Could not look up the VPN server.')
+
     def test_failed_switch_goes_back_to_a_working_vpn(self):
         self.connect('a')
         self.dead.add('203.0.113.2')
@@ -373,13 +412,37 @@ class Flows(unittest.TestCase):
     def test_failed_lookup_leaves_the_working_tunnel_alone(self):
         self.connect('a')
         ups = self.ups
-
-        def no_dns(host):
-            raise ltm.ConfigError('Could not look up the VPN server.')
-        with mock.patch.object(ltm, 'resolve_host', no_dns), \
+        with mock.patch.object(ltm, 'resolve_host', self.no_dns), \
                 self.assertRaisesRegex(ltm.ConfigError, 'Still connected to A'):
             self.connect('b')
         self.assertEqual((self.app.active, self.ups, self.endpoint), ('a', ups, '203.0.113.1'))
+
+    def test_failed_switch_does_not_leave_the_other_vpn_running_under_its_name(self):
+        self.connect('a')
+        self.dead.add('203.0.113.1')
+        self.app.run_checks()  # A is known not to work: nothing to go back to
+        with mock.patch.object(ltm, 'resolve_host', self.no_dns), self.assertRaisesRegex(ltm.ConfigError, 'will keep trying'):
+            self.connect('b')
+        self.assertEqual((self.app.active, self.endpoint), ('b', None))  # A's tunnel is gone; B is retried
+        self.dead.clear()
+        self.connect('a')  # reconnecting the VPN in use while lookups fail leaves its tunnel alone
+        with mock.patch.object(ltm, 'resolve_host', self.no_dns), self.assertRaises(ltm.ConfigError):
+            self.connect('a')
+        self.assertEqual((self.app.active, self.endpoint), ('a', '203.0.113.1'))
+
+    def test_checks_are_timed_on_the_monotonic_clock(self):
+        self.app.run_checks()
+        due = self.app.next_check - ltm.time.monotonic()
+        self.assertTrue(0 < due <= self.app.interval)
+        with mock.patch.object(ltm.time, 'time', lambda: 0.0):  # the VM's clock was set far back
+            self.assertTrue(0 < self.app.next_check - ltm.time.monotonic() <= self.app.interval)
+        self.app.api_settings({'interval': 60})  # longer: the check that was due stays due
+        self.assertTrue(0 < self.app.next_check - ltm.time.monotonic() <= due)
+        self.app.run_checks()
+        self.assertTrue(50 < self.app.next_check - ltm.time.monotonic() <= 60)
+        self.app.api_settings({'interval': 5})   # shorter: the next check comes sooner
+        self.assertTrue(0 < self.app.next_check - ltm.time.monotonic() <= 5)
+        self.assertEqual(self.app.last_reconnect, float('-inf'))  # so a reconnect is never held back after boot
 
     def test_killswitch_toggle_is_saved(self):
         with mock.patch.object(ltm, 'run', lambda *a, **k: (0, '', '')):
@@ -405,9 +468,11 @@ class Flows(unittest.TestCase):
             self.assertEqual(list(app2._load_history()), [11 + ltm.HISTORY_LEN])
 
     def test_turning_the_killswitch_on_logs_no_false_warning(self):
-        with mock.patch.object(ltm, 'run', lambda *a, **k: (0, '', '')):
+        with mock.patch.object(ltm, 'run', lambda *a, **k: (0, '', '')), mock.patch.object(ltm.log, 'error') as error:
             self.app.api_killswitch({'on': False})
             self.app.api_killswitch({'on': True})
+        # no "Could not load the kill switch" for a load that worked
+        self.assertFalse([c for c in error.call_args_list if 'Could not load' in str(c)], error.call_args_list)
         texts = [e['text'] for e in self.app.events]
         self.assertTrue(any('turned on' in t for t in texts))
         self.assertFalse(any('were missing' in t for t in texts))
@@ -455,6 +520,188 @@ class Flows(unittest.TestCase):
     def test_live_config_names_its_vpn(self):
         self.connect('b')
         self.assertEqual(ltm.live_vpn_id(), 'b')
+
+
+class PublicIp(unittest.TestCase):
+    """Finding the public IP when a VPN provider blocks some of the services that tell it."""
+
+    TRACE = 'fl=1f1\nh=1.1.1.1\nip=203.0.113.77\nts=1.0\nloc=EE\nwarp=off\n'
+
+    def setUp(self):
+        ltm._asked_first = (0, 0.0)
+        self.asked = []
+        self.answers = {}  # server -> an exception to raise; servers not listed answer
+
+    def fake_ask(self, server, path, mark=None, timeout=5):
+        self.asked.append(server)
+        if server in self.answers:
+            raise self.answers[server]
+        return {'ip': '203.0.113.77', 'loc': 'EE', 'ms': 1, 'to': '198.51.100.9', 'by': server}
+
+    def test_blocked_service_falls_back_to_the_next(self):
+        self.answers['1.1.1.1'] = REFUSED
+        with mock.patch.object(ltm, 'ask_ip', self.fake_ask):
+            self.assertEqual(ltm.public_ip()['by'], 'cloudflare.com')
+            self.assertEqual(self.asked, ['1.1.1.1', 'cloudflare.com'])
+            self.asked.clear()
+            ltm.public_ip()
+            self.assertEqual(self.asked, ['cloudflare.com'])  # the one that worked is asked first now
+            self.answers['cloudflare.com'] = TimeoutError()
+            self.asked.clear()
+            self.assertEqual(ltm.public_ip()['by'], 'checkip.amazonaws.com')
+            self.assertEqual(self.asked, ['cloudflare.com', 'checkip.amazonaws.com'])
+
+    def test_the_remembered_service_is_forgotten_after_a_while(self):
+        self.answers['1.1.1.1'] = REFUSED
+        with mock.patch.object(ltm, 'ask_ip', self.fake_ask):
+            ltm.public_ip()
+            self.answers.clear()
+            self.asked.clear()
+            ltm.public_ip()
+            self.assertEqual(self.asked, ['cloudflare.com'])
+            ltm._asked_first = (1, ltm.time.monotonic() - 1)  # time's up
+            for expected in (['1.1.1.1'], ['1.1.1.1']):  # from the top again, and it works again
+                self.asked.clear()
+                ltm.public_ip()
+                self.assertEqual(self.asked, expected)
+            # still blocked when the time is up: found again, and remembered again
+            self.answers['1.1.1.1'] = REFUSED
+            ltm.public_ip()
+            ltm._asked_first = (1, ltm.time.monotonic() - 1)
+            for expected in (['1.1.1.1', 'cloudflare.com'], ['cloudflare.com'], ['cloudflare.com']):
+                self.asked.clear()
+                ltm.public_ip()
+                self.assertEqual(self.asked, expected)
+
+    def test_no_service_answers(self):
+        self.answers = {'1.1.1.1': REFUSED,
+                        'cloudflare.com': TimeoutError(), 'checkip.amazonaws.com': TimeoutError()}
+        with mock.patch.object(ltm, 'ask_ip', self.fake_ask), self.assertRaises(OSError) as ctx:
+            ltm.public_ip()
+        self.assertEqual(ltm.short_error(ctx.exception), 'connection refused, timed out')
+        self.assertEqual(len(self.asked), len(ltm.IP_SERVICES))
+        self.assertEqual(ltm._asked_first, (0, 0.0))
+
+    def test_gives_up_when_the_time_is_spent(self):
+        def slow(server, path, mark=None, timeout=5):
+            self.asked.append(server)
+            clock[0] += timeout
+            raise TimeoutError()
+        clock = [1000.0]
+        with mock.patch.object(ltm, 'ask_ip', slow), mock.patch.object(ltm.time, 'monotonic', lambda: clock[0]), \
+                self.assertRaises(OSError):
+            ltm.public_ip(budget=10)
+        self.assertEqual(self.asked, ['1.1.1.1', 'cloudflare.com'])  # 5 s each: no time left for a third
+        self.assertLessEqual(clock[0] - 1000.0, 11)
+
+    def test_home_ip_lookup_does_not_change_the_order(self):
+        ltm._asked_first = remembered = (1, ltm.time.monotonic() + 60)
+        self.answers['1.1.1.1'] = TimeoutError()
+        with mock.patch.object(ltm, 'ask_ip', self.fake_ask):
+            ltm.public_ip(mark=ltm.FWMARK)
+        self.assertEqual((self.asked, ltm._asked_first), (['1.1.1.1', 'cloudflare.com'], remembered))
+
+    def test_ask_ip_reads_both_kinds_of_answer(self):
+        calls = []
+
+        def get(ip, path, headers=None, mark=None, timeout=5, name=None):
+            calls.append((ip, path, name))
+            return self.TRACE if path == '/cdn-cgi/trace' else '203.0.113.78\n'
+        with mock.patch.object(ltm, 'https_get', get), mock.patch.object(ltm, 'lookup', lambda name, mark, timeout: '198.51.100.9'):
+            t = ltm.ask_ip('1.1.1.1', '/cdn-cgi/trace')
+            self.assertEqual((t['ip'], t['loc'], t['to'], t['by']), ('203.0.113.77', 'EE', '1.1.1.1', '1.1.1.1/cdn-cgi/trace'))
+            t = ltm.ask_ip('checkip.amazonaws.com', '/')
+            self.assertEqual((t['ip'], t['loc'], t['to'], t['by']), ('203.0.113.78', '', '198.51.100.9', 'checkip.amazonaws.com'))
+        self.assertEqual(calls, [('1.1.1.1', '/cdn-cgi/trace', None), ('198.51.100.9', '/', 'checkip.amazonaws.com')])
+        for junk in ('<html>blocked</html>', 'a=b\nloc=EE\n', '', 'ip=not-an-ip\n'):
+            with self.subTest(junk), mock.patch.object(ltm, 'https_get', lambda *a, **k: junk), \
+                    self.assertRaisesRegex(OSError, 'unexpected answer'):
+                ltm.ask_ip('1.1.1.1', '/cdn-cgi/trace')
+
+    def test_lookup_reads_resolvectl(self):
+        out = ('cloudflare.com: 104.16.132.229                 -- link: wg-labtunnel\n'
+               '                104.16.133.229                 -- link: wg-labtunnel\n')
+        with mock.patch.object(ltm, 'run', lambda *a, **k: (0, out, '')):
+            self.assertEqual(ltm.lookup('cloudflare.com'), '104.16.132.229')
+        with mock.patch.object(ltm, 'run', lambda *a, **k: (0, 'x.example: 198.51.100.7%eth0\n', '')):
+            self.assertEqual(ltm.lookup('x.example'), '198.51.100.7')
+        for code, text in ((1, ''), (0, ''), (0, 'x.example: 2001:db8::1 -- link: wg-labtunnel\n'), (124, out)):
+            with self.subTest(text), mock.patch.object(ltm, 'run', lambda *a, **k: (code, text, 'failed')), \
+                    self.assertRaisesRegex(OSError, 'could not look up'):
+                ltm.lookup('x.example')
+
+    def test_vpn_server_lookup_uses_the_second_dns_server(self):
+        asked = []
+
+        def get(ip, path, headers=None, mark=None, timeout=5, name=None):
+            asked.append((ip, mark))
+            if ip == '1.1.1.1' or not mark:
+                raise REFUSED
+            return '{"Status": 0, "Answer": [{"type": 5, "data": "x.example."}, {"type": 1, "data": "198.51.100.7"}]}'
+        with mock.patch.object(ltm, 'https_get', get):
+            self.assertEqual(ltm.resolve_host('vpn.example'), '198.51.100.7')
+            self.assertEqual(asked, [('1.1.1.1', None), ('8.8.8.8', None), ('1.1.1.1', ltm.FWMARK), ('8.8.8.8', ltm.FWMARK)])
+            self.assertEqual(ltm.resolve_host('203.0.113.5'), '203.0.113.5')
+            self.assertEqual(ltm.lookup('vpn.example', mark=ltm.FWMARK), '198.51.100.7')
+        servfail = lambda ip, *a, **k: ('{"Status": 2}' if ip == '1.1.1.1' else
+                                          '{"Status": 0, "Answer": [{"type": 1, "data": "198.51.100.8"}]}')
+        with mock.patch.object(ltm, 'https_get', servfail):  # the first server fails: the second is asked
+            self.assertEqual(ltm.resolve_host('vpn.example'), '198.51.100.8')
+        for junk in ('[]', '{"Answer": "x"}', '{"Status": 0, "Answer": [1, {"type": 1}, {"type": 1, "data": 5}]}',
+                     '{"Status": 3}', '{"Status": 0, "Answer": [{"type": 1, "data": "fe80::1%eth0"}]}', 'not json'):
+            with self.subTest(junk), mock.patch.object(ltm, 'https_get', lambda *a, **k: junk), \
+                    self.assertRaisesRegex(ltm.ConfigError, 'Could not look up'):
+                ltm.resolve_host('vpn.example')
+
+    def checks(self, **fakes):
+        """leak_checks() on a VM whose tunnel is up and working, with some probes replaced."""
+        defaults = {
+            'killswitch_loaded': lambda: True, 'link_exists': lambda name: True,
+            'route_dev': lambda dst: ltm.IFACE, 'handshake_age': lambda: 12,
+            'dns_probe': lambda: ('203.0.113.77', ltm.IFACE, None), 'ask_ip': self.fake_ask,
+        }
+        with contextlib.ExitStack() as stack:
+            for name, fake in {**defaults, **fakes}.items():
+                stack.enter_context(mock.patch.object(ltm, name, fake))
+            result = ltm.leak_checks(True, '192.0.2.45')
+        return result, {c['id']: c for c in result['checks']}
+
+    def test_working_vpn_that_blocks_a_service_is_not_reported_as_down(self):
+        self.answers = {'1.1.1.1': REFUSED,
+                        ltm.CHECK_IP6: OSError(101, 'Network is unreachable')}
+        result, checks = self.checks()
+        self.assertEqual((result['level'], result['publicIp']), ('ok', {'ip': '203.0.113.77', 'where': 'EE'}))
+        self.assertEqual(checks['ip']['how'], 'cloudflare.com')
+
+    def test_no_internet_through_the_vpn_says_why(self):
+        self.answers = {s: REFUSED for s, _ in ltm.IP_SERVICES}
+        self.answers[ltm.CHECK_IP6] = OSError(101, 'Network is unreachable')
+        result, checks = self.checks()
+        self.assertEqual((result['level'], checks['ip']['level']), ('down', 'warn'))
+        self.assertEqual(checks['ip']['text'], 'No internet through the VPN (connection refused)')
+
+    def test_leaks_are_still_caught_with_any_service(self):
+        self.answers = {'1.1.1.1': REFUSED,
+                        ltm.CHECK_IP6: OSError(101, 'Network is unreachable')}
+        # the answered request went to 198.51.100.9: routed outside the tunnel
+        result, checks = self.checks(route_dev=lambda dst: 'eth0' if dst == '198.51.100.9' else ltm.IFACE)
+        self.assertEqual((result['level'], checks['ip']['level']), ('leak', 'fail'))
+        self.assertIn('outside the tunnel', checks['ip']['text'])
+        # the service saw the home IP
+        home = lambda server, path, mark=None, timeout=5: {**self.fake_ask(server, path), 'ip': '192.0.2.45'}
+        result, checks = self.checks(ask_ip=home)
+        self.assertEqual((result['level'], checks['ip']['level']), ('leak', 'fail'))
+        self.assertIn('home IP', checks['ip']['text'])
+
+    def test_wait_tunnel_accepts_a_vpn_that_blocks_a_service(self):
+        self.answers['1.1.1.1'] = REFUSED
+        with mock.patch.object(ltm, 'ask_ip', self.fake_ask), mock.patch.object(ltm, 'route_dev', lambda dst: ltm.IFACE):
+            ltm.wait_tunnel(seconds=2)  # no ConfigError
+        self.answers = {s: REFUSED for s, _ in ltm.IP_SERVICES}
+        with mock.patch.object(ltm, 'ask_ip', self.fake_ask), mock.patch.object(ltm, 'handshake_age', lambda: 3), \
+                mock.patch.object(ltm.time, 'sleep', lambda s: None), \
+                self.assertRaisesRegex(ltm.ConfigError, r'no internet traffic gets through it \(connection refused\)'):
+            ltm.wait_tunnel(seconds=0.2)
 
 
 class Misc(unittest.TestCase):

@@ -33,7 +33,7 @@ rm -rf "$STAGE" "$ROLLBACK"
 is_installed || die "Lab Tunnel Manager is not installed yet. Run: sudo bash $SRC/install.sh"
 [[ -f $ETC/settings.json ]] || die "$ETC/settings.json is missing. Run: sudo lab-tunnel-manager setup"
 old=$(version_of "$APP" || true)
-new=$(version_of "$SRC")
+new=$(version_of "$SRC" || true)
 [[ -n $new ]] || die "This release's lab_tunnel_manager.py does not run with this Python."
 if [[ -n $old && $old != "$new" && $(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -1) == "$old" ]] && ((!force)); then
     die "Version $old is installed, which is newer than this release ($new). Use --force to go back to $new anyway."
